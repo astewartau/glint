@@ -1,4 +1,5 @@
 mod app;
+mod apps;
 mod cr3;
 mod decode;
 mod raw;
@@ -89,6 +90,15 @@ fn on_network(dir: &Path) -> bool {
 fn main() -> eframe::Result {
     START.get_or_init(std::time::Instant::now);
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.first().is_some_and(|a| a.as_os_str() == "--apps") {
+        // What the "Open with" menu would offer for each file.
+        for f in &args[1..] {
+            let c = apps::for_file(f);
+            let names = |v: &[apps::App]| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ");
+            println!("{}\n  for this type: {}\n  more apps: {}", f.display(), names(&c.matching), names(&c.other));
+        }
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a.as_os_str() == "--check") {
         check(&args[1..]);
         return Ok(());

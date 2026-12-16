@@ -49,8 +49,9 @@ Animated images show their first frame.
 | Esc / Q | Quit (Esc closes the settings window first) |
 
 Click a thumbnail to jump to it; scroll over the strip to browse it.
-Right-click for a menu with fit, actual size, fullscreen, the strip and
-**Settings**.
+Right-click for a menu with **Open with** (the apps that handle this file's
+type, such as darktable for RAW files, with every other image app under More
+apps), fit, actual size, fullscreen, the strip and **Settings**.
 
 ## Settings
 
@@ -71,4 +72,4 @@ install -Dm644 assets/glint.svg ~/.local/share/icons/hicolor/scalable/apps/glint
 ```
 
 `glint --check FILE...` decodes files without opening a window and prints how
-long each took. `GLINT_TIMING=1 glint FILE` prints the time to the first image.
+long each took. `glint --apps FILE...` lists what Open with would offer. `GLINT_TIMING=1 glint FILE` prints the time to the first image.

@@ -8,6 +8,7 @@ use egui::{
     TextureWrapMode, Vec2, ViewportCommand,
 };
 
+use crate::apps;
 use crate::settings::Settings;
 use crate::workers::{Done, Workers};
 
@@ -66,6 +67,10 @@ pub struct Viewer {
 
     settings: Settings,
     settings_open: bool,
+    /// "Open with" choices for the image they were found for.
+    open_with: Option<(usize, apps::Choices)>,
+    /// A short message at the bottom of the window, and when it appeared.
+    toast: Option<(String, Instant)>,
     /// The folder is on a network mount: preload less, thumbnail only what's visible.
     network: bool,
     /// The direction last moved through the folder, so loading runs ahead of it.
@@ -133,6 +138,8 @@ impl Viewer {
             fit: true,
             settings: Settings::load(),
             settings_open: false,
+            open_with: None,
+            toast: None,
             network,
             forward: true,
             strip_x: 0.0,
@@ -501,6 +508,8 @@ impl Viewer {
     fn context_menu(&mut self, ctx: &Context, response: &egui::Response, view: Rect, ppp: f32) {
         response.context_menu(|ui| {
             ui.set_min_width(190.0);
+            self.open_with_menu(ui);
+            ui.separator();
             if ui.button("Fit to window\t0").clicked() {
                 self.fit_view();
                 ui.close_menu();
@@ -526,6 +535,66 @@ impl Viewer {
                 ui.close_menu();
             }
         });
+    }
+
+    fn open_with_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.paths.get(self.current).cloned() else { return };
+        if self.open_with.as_ref().is_none_or(|(i, _)| *i != self.current) {
+            self.open_with = Some((self.current, apps::for_file(&path)));
+        }
+        let mut launch = None;
+        ui.menu_button("Open with", |ui| {
+            let Some((_, choices)) = &self.open_with else { return };
+            ui.set_min_width(180.0);
+            for app in &choices.matching {
+                if ui.button(&app.name).clicked() {
+                    launch = Some(app.clone());
+                }
+            }
+            if !choices.other.is_empty() {
+                if !choices.matching.is_empty() {
+                    ui.separator();
+                }
+                ui.menu_button("More apps", |ui| {
+                    ui.set_min_width(180.0);
+                    for app in &choices.other {
+                        if ui.button(&app.name).clicked() {
+                            launch = Some(app.clone());
+                        }
+                    }
+                });
+            }
+            if choices.matching.is_empty() && choices.other.is_empty() {
+                ui.label("No apps found");
+            }
+        });
+        if let Some(app) = launch {
+            ui.close_menu();
+            match apps::launch(&app, &path) {
+                Ok(()) => self.toast = Some((format!("Opening in {}", app.name), Instant::now())),
+                Err(e) => self.toast = Some((e, Instant::now())),
+            }
+        }
+    }
+
+    fn draw_toast(&mut self, painter: &egui::Painter, view: Rect) -> bool {
+        let Some((text, since)) = &self.toast else { return false };
+        let age = since.elapsed().as_secs_f32();
+        if age > 2.5 {
+            self.toast = None;
+            return false;
+        }
+        let alpha = if age < 2.0 { 1.0 } else { 1.0 - (age - 2.0) / 0.5 };
+        let galley = painter.layout_no_wrap(
+            text.clone(),
+            FontId::proportional(14.0),
+            Color32::from_white_alpha((235.0 * alpha) as u8),
+        );
+        let pos = pos2(view.center().x - galley.size().x / 2.0, view.bottom() - 24.0 - galley.size().y);
+        let bg = Rect::from_min_size(pos, galley.size()).expand2(vec2(12.0, 7.0));
+        painter.rect_filled(bg, CornerRadius::same(255), Color32::from_black_alpha((170.0 * alpha) as u8));
+        painter.galley(pos, galley, Color32::WHITE);
+        true
     }
 
     fn toggle_fullscreen(&self, ctx: &Context) {
@@ -831,6 +900,9 @@ impl eframe::App for Viewer {
                     moving = true;
                 }
                 self.context_menu(ctx, &response, view, ppp);
+                if self.draw_toast(&painter, view) {
+                    moving = true;
+                }
                 if self.last_nav.elapsed().as_secs_f32() < 2.2 {
                     moving = true;
                 }

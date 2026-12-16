@@ -336,11 +336,7 @@ fn exif_orientation<R: std::io::BufRead + std::io::Seek>(mut reader: R) -> Optio
 fn svg(path: &Path, side: u32) -> Result<(ColorImage, [u32; 2]), String> {
     use resvg::{tiny_skia, usvg};
     static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-    let options = OPTIONS.get_or_init(|| {
-        let mut o = usvg::Options::default();
-        std::sync::Arc::make_mut(&mut o.fontdb).load_system_fonts();
-        o
-    });
+    let options = OPTIONS.get_or_init(svg_options);
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let tree = usvg::Tree::from_data(&data, options).map_err(|e| e.to_string())?;
     let size = tree.size();
@@ -353,6 +349,135 @@ fn svg(path: &Path, side: u32) -> Result<(ColorImage, [u32; 2]), String> {
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data());
     Ok((img, [w, h]))
+}
+
+/// SVG options with the system's fonts, resolved the way other desktop apps
+/// resolve them: a missing family (Helvetica, say) becomes fontconfig's
+/// substitute, rather than whatever font happens to contain the letters.
+fn svg_options() -> resvg::usvg::Options<'static> {
+    use resvg::usvg::{self, fontdb, FontFamily, FontResolver, FontStretch, FontStyle};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    let mut o = usvg::Options::default();
+    let db = Arc::make_mut(&mut o.fontdb);
+    db.load_system_fonts();
+    let known: Arc<HashSet<String>> = Arc::new(
+        db.faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
+            .collect(),
+    );
+    // The first of fontconfig's ranked substitutes that can actually be loaded.
+    let cache: Arc<Mutex<HashMap<String, Option<String>>>> = Arc::default();
+    let substitute = {
+        let known = known.clone();
+        move |family: &str| -> Option<String> {
+            if known.contains(&family.to_lowercase()) {
+                return Some(family.to_string());
+            }
+            let mut cache = cache.lock().unwrap();
+            cache
+                .entry(family.to_lowercase())
+                .or_insert_with(|| {
+                    let out = std::process::Command::new("fc-match")
+                        .args(["-s", "-f", "%{family[0]}\n", family])
+                        .output()
+                        .ok()?;
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .take(30)
+                        .find(|f| known.contains(&f.to_lowercase()))
+                        .map(String::from)
+                })
+                .clone()
+        }
+    };
+    if let Some(f) = substitute("serif") {
+        db.set_serif_family(f);
+    }
+    if let Some(f) = substitute("sans-serif") {
+        db.set_sans_serif_family(f);
+    }
+    if let Some(f) = substitute("monospace") {
+        db.set_monospace_family(f);
+    }
+
+    o.font_resolver = FontResolver {
+        select_font: Box::new(move |font, db| {
+            let names: Vec<String> = font
+                .families()
+                .iter()
+                .filter_map(|f| match f {
+                    FontFamily::Named(n) => substitute(n),
+                    _ => None,
+                })
+                .collect();
+            let mut families: Vec<fontdb::Family> = Vec::new();
+            let mut named = names.iter();
+            for f in font.families() {
+                families.push(match f {
+                    FontFamily::Serif => fontdb::Family::Serif,
+                    FontFamily::SansSerif => fontdb::Family::SansSerif,
+                    FontFamily::Cursive => fontdb::Family::Cursive,
+                    FontFamily::Fantasy => fontdb::Family::Fantasy,
+                    FontFamily::Monospace => fontdb::Family::Monospace,
+                    FontFamily::Named(n) => match named.next() {
+                        Some(sub) => fontdb::Family::Name(sub),
+                        None => fontdb::Family::Name(n),
+                    },
+                });
+            }
+            families.push(fontdb::Family::SansSerif);
+            let stretch = match font.stretch() {
+                FontStretch::UltraCondensed => fontdb::Stretch::UltraCondensed,
+                FontStretch::ExtraCondensed => fontdb::Stretch::ExtraCondensed,
+                FontStretch::Condensed => fontdb::Stretch::Condensed,
+                FontStretch::SemiCondensed => fontdb::Stretch::SemiCondensed,
+                FontStretch::Normal => fontdb::Stretch::Normal,
+                FontStretch::SemiExpanded => fontdb::Stretch::SemiExpanded,
+                FontStretch::Expanded => fontdb::Stretch::Expanded,
+                FontStretch::ExtraExpanded => fontdb::Stretch::ExtraExpanded,
+                FontStretch::UltraExpanded => fontdb::Stretch::UltraExpanded,
+            };
+            let style = match font.style() {
+                FontStyle::Normal => fontdb::Style::Normal,
+                FontStyle::Italic => fontdb::Style::Italic,
+                FontStyle::Oblique => fontdb::Style::Oblique,
+            };
+            db.query(&fontdb::Query {
+                families: &families,
+                weight: fontdb::Weight(font.weight()),
+                stretch,
+                style,
+            })
+        }),
+        // For characters the chosen font lacks: any font with the character,
+        // except symbol fonts, which map ordinary letters to Greek and dingbats.
+        select_fallback: Box::new(|c, used, db| {
+            let base = db.face(*used.first()?)?.clone();
+            let is_symbol = |face: &fontdb::FaceInfo| {
+                face.families.iter().any(|(n, _)| {
+                    let n = n.to_lowercase();
+                    ["symbol", "dingbat", "wingding", "webdings"].iter().any(|s| n.contains(s))
+                })
+            };
+            let mut candidates: Vec<&fontdb::FaceInfo> = db
+                .faces()
+                .filter(|f| !used.contains(&f.id) && !(c.is_alphanumeric() && is_symbol(f)))
+                .collect();
+            // Prefer the same style and weight as the font being replaced.
+            candidates.sort_by_key(|f| (f.style != base.style, f.weight.0.abs_diff(base.weight.0)));
+            let has_char = |id| {
+                db.with_face_data(id, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .is_ok_and(|face| face.glyph_index(c).is_some())
+                })
+                .unwrap_or(false)
+            };
+            candidates.into_iter().find(|f| has_char(f.id)).map(|f| f.id)
+        }),
+    };
+    o
 }
 
 /// Converts to egui's premultiplied pixels, shrinking to `max_side` if needed.

@@ -1230,6 +1230,7 @@ dependencies = [
  "natord",
  "png 0.17.16",
  "resvg",
+ "ttf-parser",
  "turbojpeg",
  "url",
 ]

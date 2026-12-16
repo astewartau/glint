@@ -2,9 +2,25 @@
 
 # glint
 
-A minimal image viewer for Linux that opens instantly: a translucent window,
-smooth zoom and pan, the folder's photos in a strip along the bottom, and
-almost any image format.
+A minimal image viewer that opens instantly: a translucent window, smooth zoom
+and pan, the folder's photos in a strip along the bottom, and almost any image
+format. Website: **https://astewartau.github.io/glint/**
+
+![glint showing a mountain sunset with the photo strip](docs/screenshots/main.webp)
+
+## Download
+
+Linux, macOS (Apple silicon and Intel) and Windows builds are on the
+[releases page](https://github.com/astewartau/glint/releases/latest).
+
+- **Linux:** unpack and run `./install.sh` to put glint in `~/.local/bin` with
+  its launcher and icon.
+- **macOS:** unzip and move `glint.app` to Applications. It isn't signed, so the
+  first time, right-click it and choose Open.
+- **Windows:** unzip and run `glint.exe`.
+
+The downloads open everything below except HEIC, AVIF and RAW formats other
+than CR3, which need system libraries; build from source on Linux for those.
 
 ## Speed
 
@@ -32,6 +48,11 @@ JPEG, PNG, APNG, GIF, WebP, AVIF, HEIC/HEIF, JPEG XL, TIFF, BMP, ICO, TGA, DDS,
 HDR, OpenEXR, QOI, PNM, farbfeld, SVG, and camera RAW through libraw (CR2, CR3,
 NEF, ARW, DNG, RAF, ORF, RW2, PEF and more). EXIF orientation is honoured.
 Animated images show their first frame.
+
+<p>
+  <img src="docs/screenshots/aurora.webp" width="49%" alt="glint showing an aurora">
+  <img src="docs/screenshots/settings.webp" width="49%" alt="glint's settings window">
+</p>
 
 ## Keys and mouse
 
@@ -63,7 +84,12 @@ They are saved in `~/.config/glint/settings.conf`.
 ## Building
 
 Needs Rust, and the system libraries libjpeg-turbo, libheif, libraw and dav1d
-(all in Arch's official repos).
+(all in Arch's official repos). `cargo build --release --no-default-features
+--features portable` builds without them, as the downloads are (libjpeg-turbo
+is then built in, which needs cmake).
+
+Releases are built by `.github/workflows/release.yml` when a `v*` tag is
+pushed.
 
 ```bash
 cargo install --path . --root ~/.local

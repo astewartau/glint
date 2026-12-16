@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>glint — an image viewer that opens instantly</title>
+<meta name="description" content="glint is a minimal, instant-opening image viewer: translucent window, smooth zoom and pan, a photo strip, and almost any format including camera RAW.">
+<meta property="og:title" content="glint">
+<meta property="og:description" content="A minimal image viewer that opens instantly.">
+<meta property="og:image" content="https://astewartau.github.io/glint/screenshots/social.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="glint.svg" type="image/svg+xml">
+<style>
+:root {
+  --bg: #0b0f1a;
+  --panel: #121827;
+  --line: #1f2840;
+  --text: #e8ecf5;
+  --muted: #9aa5bd;
+  --accent: #ffd36b;
+  --sky: #4fb3ef;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: radial-gradient(1200px 600px at 70% -10%, #1d2b4d 0%, transparent 60%), var(--bg);
+  color: var(--text);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Inter, Roboto, sans-serif;
+}
+a { color: var(--sky); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
+nav { display: flex; align-items: center; justify-content: space-between; padding: 18px 0; }
+nav .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; color: var(--text); font-size: 18px; }
+nav .brand img { width: 30px; height: 30px; }
+nav .links a { color: var(--muted); margin-left: 20px; font-size: 15px; }
+
+header { text-align: center; padding: 48px 0 28px; }
+header img.logo { width: 96px; height: 96px; filter: drop-shadow(0 10px 30px rgba(255, 211, 107, .18)); }
+h1 { font-size: clamp(40px, 7vw, 64px); margin: 12px 0 6px; letter-spacing: -0.03em; line-height: 1.05; }
+.tagline { font-size: clamp(18px, 2.6vw, 22px); color: var(--muted); margin: 0 auto 28px; max-width: 640px; }
+.downloads { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 15px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+}
+.btn:hover { text-decoration: none; border-color: #34405f; }
+.btn.primary { background: var(--accent); color: #1a1405; border-color: var(--accent); }
+.btn small { font-weight: 450; opacity: .7; }
+.note { color: var(--muted); font-size: 14px; margin-top: 14px; }
+
+.hero-shot { margin: 40px auto 0; }
+.hero-shot img, .gallery img {
+  display: block; width: 100%; height: auto; border-radius: 12px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .06);
+}
+
+section { padding: 64px 0 8px; }
+h2 { font-size: 28px; letter-spacing: -0.02em; margin: 0 0 22px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+.card h3 { margin: 0 0 6px; font-size: 17px; }
+.card p { margin: 0; color: var(--muted); font-size: 15px; }
+
+.gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+.gallery figure { margin: 0; }
+.gallery figcaption { color: var(--muted); font-size: 14px; margin-top: 10px; text-align: center; }
+
+.formats { display: flex; flex-wrap: wrap; gap: 8px; }
+.formats span { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: 14px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 15px; }
+td { padding: 9px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td:first-child { color: var(--muted); white-space: nowrap; padding-right: 20px; width: 1%; }
+kbd {
+  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #1a2236; border: 1px solid #2a3552; border-bottom-width: 2px;
+  border-radius: 5px; padding: 1px 6px; color: var(--text);
+}
+pre {
+  background: #0e1422; border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; overflow-x: auto; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+footer { color: var(--muted); font-size: 14px; text-align: center; padding: 56px 0 40px; }
+@media (max-width: 560px) {
+  nav .links a { margin-left: 12px; }
+  td:first-child { white-space: normal; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="./"><img src="glint.svg" alt="">glint</a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/astewartau/glint">GitHub</a>
+    </div>
+  </nav>
+
+  <header id="download">
+    <img class="logo" src="glint.svg" alt="glint icon">
+    <h1>glint</h1>
+    <p class="tagline">An image viewer that opens instantly. Smooth zoom and pan, the whole folder in a strip, and almost any format — including camera RAW.</p>
+    <div class="downloads">
+      <a class="btn" data-os="linux" href="https://github.com/astewartau/glint/releases/latest/download/glint-linux-x86_64.tar.gz">Linux <small>x86_64</small></a>
+      <a class="btn" data-os="mac-arm" href="https://github.com/astewartau/glint/releases/latest/download/glint-macos-arm64.zip">macOS <small>Apple silicon</small></a>
+      <a class="btn" data-os="mac-intel" href="https://github.com/astewartau/glint/releases/latest/download/glint-macos-x86_64.zip">macOS <small>Intel</small></a>
+      <a class="btn" data-os="windows" href="https://github.com/astewartau/glint/releases/latest/download/glint-windows-x86_64.zip">Windows <small>x86_64</small></a>
+    </div>
+    <p class="note">Free and open source (MIT). <a href="https://github.com/astewartau/glint/releases">All releases</a> · <a href="#build">Build from source</a></p>
+  </header>
+
+  <div class="hero-shot">
+    <img src="screenshots/main.webp" width="1600" height="1149" alt="glint showing a mountain sunset with a strip of thumbnails along the bottom">
+  </div>
+
+  <section id="features">
+    <h2>Fast where it counts</h2>
+    <div class="grid">
+      <div class="card"><h3>Opens instantly</h3><p>Decoding starts before the window exists, so a photo is usually on screen 40–70 ms after launch.</p></div>
+      <div class="card"><h3>Decodes only what you see</h3><p>JPEGs and RAW previews are decoded at screen size by libjpeg-turbo; full resolution loads when you zoom in.</p></div>
+      <div class="card"><h3>Smooth zoom and pan</h3><p>Zoom eases around the pointer; drag to pan and flick to glide. Images stay centred and never get lost off-screen.</p></div>
+      <div class="card"><h3>The whole folder</h3><p>Arrow keys step through the folder with neighbours preloaded, and a photo strip shows where you are.</p></div>
+      <div class="card"><h3>Kind to network folders</h3><p>On NAS shares the current photo loads first and reads stay small, so slow links still feel responsive.</p></div>
+      <div class="card"><h3>Minimal by design</h3><p>A translucent window with nothing in the way. Right-click for Open with, fit, fullscreen and settings.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>A closer look</h2>
+    <div class="gallery">
+      <figure><img src="screenshots/aurora.webp" loading="lazy" width="1600" height="1149" alt="glint showing an aurora"><figcaption>Step through a folder with the arrow keys</figcaption></figure>
+      <figure><img src="screenshots/settings.webp" loading="lazy" width="1600" height="1149" alt="glint's settings window"><figcaption>Tune zoom, animation, glide and transparency</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Formats</h2>
+    <div class="formats">
+      <span>JPEG</span><span>PNG</span><span>GIF</span><span>WebP</span><span>JPEG XL</span><span>TIFF</span>
+      <span>BMP</span><span>ICO</span><span>TGA</span><span>DDS</span><span>OpenEXR</span><span>HDR</span>
+      <span>QOI</span><span>PNM</span><span>SVG</span><span>Canon CR3</span><span>HEIC*</span><span>AVIF*</span>
+      <span>CR2, NEF, ARW, DNG, RAF, ORF, RW2…*</span>
+    </div>
+    <p class="note">EXIF rotation is honoured. * HEIC, AVIF and other RAW formats use system libraries (libheif, dav1d, libraw), so they're available when built from source on Linux; the downloads cover everything else.</p>
+  </section>
+
+  <section>
+    <h2>Keys</h2>
+    <table>
+      <tr><td><kbd>→</kbd> <kbd>Space</kbd> / <kbd>←</kbd> <kbd>Backspace</kbd></td><td>Next / previous image (also <kbd>PgDn</kbd> <kbd>PgUp</kbd>, <kbd>J</kbd> <kbd>K</kbd>)</td></tr>
+      <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>First / last image</td></tr>
+      <tr><td>Wheel, pinch, <kbd>+</kbd> <kbd>−</kbd></td><td>Zoom around the pointer</td></tr>
+      <tr><td>Drag · double-click</td><td>Pan (flick to glide) · toggle fit and 100%</td></tr>
+      <tr><td><kbd>0</kbd> / <kbd>1</kbd></td><td>Fit / actual size</td></tr>
+      <tr><td><kbd>T</kbd> · <kbd>F</kbd></td><td>Photo strip · fullscreen</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Quit</td></tr>
+    </table>
+  </section>
+
+  <section id="build">
+    <h2>Build from source</h2>
+    <p>With Rust and the system libraries libjpeg-turbo, libheif, libraw and dav1d (all in Arch's official repos):</p>
+<pre>git clone https://github.com/astewartau/glint
+cd glint
+cargo install --path . --root ~/.local
+cp assets/glint.desktop ~/.local/share/applications/
+install -Dm644 assets/glint.svg ~/.local/share/icons/hicolor/scalable/apps/glint.svg</pre>
+    <p class="note">macOS: the app is unsigned, so the first time, right-click it and choose Open.</p>
+  </section>
+
+  <footer>glint · MIT licence · <a href="https://github.com/astewartau/glint">github.com/astewartau/glint</a></footer>
+</div>
+<script>
+// Highlight the download for this visitor's system.
+(function () {
+  var ua = navigator.userAgent, os = null;
+  if (/Windows/.test(ua)) os = "windows";
+  else if (/Mac/.test(ua)) os = "mac-arm";
+  else if (/Linux|X11/.test(ua) && !/Android/.test(ua)) os = "linux";
+  var b = os && document.querySelector('[data-os="' + os + '"]');
+  if (b) { b.classList.add("primary"); b.parentNode.insertBefore(b, b.parentNode.firstChild); }
+})();
+</script>
+</body>
+</html>

@@ -168,6 +168,7 @@ fn with_size(img: DynamicImage) -> (DynamicImage, [u32; 2]) {
     (img, size)
 }
 
+#[cfg(feature = "fast-jpeg")]
 /// Decodes a JPEG at the smallest of libjpeg-turbo's built-in scales that is
 /// still at least `target` on the long side. `orientation` overrides the
 /// JPEG's own EXIF (for RAW previews, whose rotation is in the RAW file).
@@ -216,6 +217,24 @@ fn jpeg(
     Ok((img, full))
 }
 
+/// Decodes a JPEG in full with the pure-Rust decoder (builds without
+/// libjpeg-turbo). `orientation` overrides the JPEG's own EXIF.
+#[cfg(not(feature = "fast-jpeg"))]
+fn jpeg(
+    bytes: &[u8],
+    _target: u32,
+    orientation: Option<Orientation>,
+) -> Result<(DynamicImage, [u32; 2]), String> {
+    let mut decoder =
+        image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let own = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if let Some(o) = orientation.or(own) {
+        img.apply_orientation(o);
+    }
+    Ok(with_size(img))
+}
+
 fn swaps_axes(o: Orientation) -> bool {
     matches!(
         o,
@@ -240,6 +259,12 @@ fn general(bytes: Vec<u8>) -> Result<DynamicImage, String> {
     Ok(img)
 }
 
+#[cfg(not(feature = "heif"))]
+fn heif(_path: &Path) -> Result<DynamicImage, String> {
+    Err("HEIC support isn't included in this build".into())
+}
+
+#[cfg(feature = "heif")]
 fn heif(path: &Path) -> Result<DynamicImage, String> {
     use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
     static LIB: OnceLock<LibHeif> = OnceLock::new();
@@ -289,6 +314,7 @@ fn raw_file(path: &Path, target: u32) -> Result<(DynamicImage, [u32; 2]), String
     raw::develop(path).map(with_size)
 }
 
+#[cfg(feature = "fast-jpeg")]
 fn exif_orientation<R: std::io::BufRead + std::io::Seek>(mut reader: R) -> Option<Orientation> {
     let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;

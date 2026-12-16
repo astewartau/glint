@@ -1,9 +1,13 @@
 //! "Open with": the installed applications (from their `.desktop` files) that
 //! can open a file, and launching one with it.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
 #[derive(Clone)]
@@ -19,6 +23,7 @@ pub struct Choices {
     pub other: Vec<App>,
 }
 
+#[cfg(target_os = "linux")]
 fn data_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let mut dirs = vec![std::env::var_os("XDG_DATA_HOME")
@@ -32,6 +37,7 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "linux")]
 /// The MIME type for a file, from its extension and the shared MIME database.
 fn mime_type(path: &Path) -> Option<String> {
     static GLOBS: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -57,6 +63,7 @@ fn mime_type(path: &Path) -> Option<String> {
     globs.get(&ext).cloned()
 }
 
+#[cfg(target_os = "linux")]
 /// All visible applications, keyed by desktop file id (earlier dirs win).
 fn installed() -> &'static Vec<App> {
     static APPS: OnceLock<Vec<App>> = OnceLock::new();
@@ -83,6 +90,7 @@ fn installed() -> &'static Vec<App> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn parse(path: &Path) -> Option<App> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut in_entry = false;
@@ -117,6 +125,7 @@ fn parse(path: &Path) -> Option<App> {
     Some(App { name: name?, exec: exec?, mime_types: mime })
 }
 
+#[cfg(target_os = "linux")]
 fn program_exists(program: &str) -> bool {
     if program.contains('/') {
         return Path::new(program).exists();
@@ -126,6 +135,15 @@ fn program_exists(program: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Elsewhere, hand the file to the system's default app.
+#[cfg(not(target_os = "linux"))]
+pub fn for_file(_path: &Path) -> Choices {
+    let exec = if cfg!(target_os = "macos") { "open %f" } else { "explorer %f" };
+    let app = App { name: "Default app".into(), exec: exec.into(), mime_types: Vec::new() };
+    Choices { matching: vec![app], other: Vec::new() }
+}
+
+#[cfg(target_os = "linux")]
 pub fn for_file(path: &Path) -> Choices {
     let mime = mime_type(path);
     let (mut matching, mut other) = (Vec::new(), Vec::new());

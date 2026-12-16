@@ -4,12 +4,46 @@
 //! Showing that is instant and matches what the camera displayed, so it is the
 //! first choice; a full demosaic only happens when the preview is missing or tiny.
 
-use std::ffi::CString;
-use std::os::raw::{c_char, c_int, c_uint, c_ushort, c_void};
 use std::path::Path;
 
 use image::metadata::Orientation;
-use image::{DynamicImage, RgbImage};
+use image::DynamicImage;
+
+/// Extensions handed to libraw rather than the general decoders.
+pub const EXTENSIONS: &[&str] = &[
+    "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25",
+    "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2",
+    "srf", "srw", "x3f",
+];
+
+#[cfg(feature = "libraw")]
+pub use libraw::{develop, preview};
+
+#[cfg(not(feature = "libraw"))]
+pub fn preview(_path: &Path) -> Result<(Preview, Orientation), String> {
+    Err("RAW decoding through libraw isn't included in this build".into())
+}
+
+#[cfg(not(feature = "libraw"))]
+pub fn develop(_path: &Path) -> Result<DynamicImage, String> {
+    Err("RAW decoding through libraw isn't included in this build".into())
+}
+
+/// What a RAW file can show quickly.
+#[cfg_attr(not(feature = "libraw"), allow(dead_code))]
+pub enum Preview {
+    /// The camera's embedded JPEG, still compressed, so it can be decoded at
+    /// whatever size is needed.
+    Jpeg(Vec<u8>),
+    Image(DynamicImage),
+}
+
+#[cfg(feature = "libraw")]
+mod libraw {
+use super::*;
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int, c_uint, c_ushort, c_void};
+use image::RgbImage;
 
 #[repr(C)]
 struct ProcessedImage {
@@ -39,13 +73,6 @@ extern "C" {
     fn libraw_set_output_bps(lr: *mut c_void, value: c_int);
     fn libraw_close(lr: *mut c_void);
 }
-
-/// Extensions handed to libraw rather than the general decoders.
-pub const EXTENSIONS: &[&str] = &[
-    "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25",
-    "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2",
-    "srf", "srw", "x3f",
-];
 
 /// The start of `libraw_data_t`, up to the rotation libraw read from the file.
 #[repr(C)]
@@ -94,14 +121,6 @@ impl Mem {
         let h = self.header();
         unsafe { std::slice::from_raw_parts(h.data.as_ptr(), h.data_size as usize) }
     }
-}
-
-/// What a RAW file can show quickly.
-pub enum Preview {
-    /// The camera's embedded JPEG, still compressed, so it can be decoded at
-    /// whatever size is needed.
-    Jpeg(Vec<u8>),
-    Image(DynamicImage),
 }
 
 fn open(path: &Path) -> Result<Handle, String> {
@@ -174,4 +193,5 @@ fn processed_to_image(mem: &Mem) -> Result<DynamicImage, String> {
         }
         _ => Err("unsupported libraw output".into()),
     }
+}
 }

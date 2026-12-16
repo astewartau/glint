@@ -8,10 +8,10 @@ license = "MIT"
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 egui = { version = "0.31", features = ["bytemuck"] }
-image = { version = "0.25", features = ["avif-native"] }
+image = "0.25"
 jxl-oxide = { version = "0.11", features = ["image"] }
 resvg = "0.45"
-libheif-rs = "1"
+libheif-rs = { version = "1", optional = true }
 kamadak-exif = "0.6"
 png = "0.17"
 md-5 = "0.10"
@@ -19,7 +19,22 @@ url = "2"
 crossbeam-channel = "0.5"
 natord = "1"
 bytemuck = "1"
-turbojpeg = { version = "1.6", default-features = false, features = ["pkg-config"] }
+turbojpeg = { version = "1.6", default-features = false, optional = true }
+
+[features]
+# Everything, using the system's libraries (libjpeg-turbo, libheif, libraw,
+# dav1d): the fastest and fullest build, for building on Linux.
+default = ["jpeg-system", "heif", "libraw", "avif"]
+# The release downloads: libjpeg-turbo built in, everything else pure Rust,
+# so the binary runs anywhere without extra libraries.
+portable = ["jpeg-vendored"]
+
+jpeg-system = ["fast-jpeg", "turbojpeg/pkg-config"]
+jpeg-vendored = ["fast-jpeg", "turbojpeg/cmake"]
+fast-jpeg = ["dep:turbojpeg"]
+heif = ["dep:libheif-rs"]
+libraw = []
+avif = ["image/avif-native"]
 
 [profile.release]
 opt-level = 3

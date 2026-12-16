@@ -3,6 +3,7 @@
 //! show their photo strip at once, and thumbnails made here help them too.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -95,15 +96,18 @@ pub fn store(path: &Path, img: &ColorImage) {
         return;
     }
     let dir = root.join("normal");
-    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    let _ = builder.create(&dir);
     let tmp = dir.join(format!(".glint-{}-{}", std::process::id(), key.name));
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&tmp)?;
         let [w, h] = img.size;
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
         encoder.set_color(png::ColorType::Rgba);

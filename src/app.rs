@@ -18,6 +18,8 @@ const FRICTION: f32 = 5.5;
 const MAX_SCALE: f32 = 64.0;
 /// Full images kept in memory on each side of the current one.
 const KEEP: usize = 3;
+/// The same on a network folder, where every read is expensive.
+const KEEP_NETWORK: usize = 1;
 
 enum Slot {
     Loading,
@@ -64,6 +66,8 @@ pub struct Viewer {
 
     settings: Settings,
     settings_open: bool,
+    /// The folder is on a network mount: preload less, thumbnail only what's visible.
+    network: bool,
     /// The direction last moved through the folder, so loading runs ahead of it.
     forward: bool,
 
@@ -87,7 +91,13 @@ fn texture_options() -> TextureOptions {
 }
 
 impl Viewer {
-    pub fn new(ctx: &Context, paths: Vec<PathBuf>, current: usize, workers: Workers) -> Self {
+    pub fn new(
+        ctx: &Context,
+        paths: Vec<PathBuf>,
+        current: usize,
+        workers: Workers,
+        network: bool,
+    ) -> Self {
         workers.set_context(ctx.clone());
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::TRANSPARENT;
@@ -110,6 +120,7 @@ impl Viewer {
             fit: true,
             settings: Settings::load(),
             settings_open: false,
+            network,
             forward: true,
             strip_x: 0.0,
             strip_target: 0.0,
@@ -134,7 +145,8 @@ impl Viewer {
             return;
         }
         let mut order = vec![self.current];
-        for d in 1..=KEEP.min(n / 2 + 1) {
+        let keep = if self.network { KEEP_NETWORK } else { KEEP };
+        for d in 1..=keep.min(n / 2 + 1) {
             let (next, prev) = ((self.current + d) % n, (self.current + n - d % n) % n);
             if self.forward {
                 order.extend([next, prev]);
@@ -187,6 +199,12 @@ impl Viewer {
         let i = if self.settings.wrap_around { i.rem_euclid(n) } else { i.clamp(0, n - 1) };
         self.forward = delta > 0;
         self.go(i as usize);
+    }
+
+    /// Thumbnails wait while the photo being looked at is still loading.
+    fn pause_thumbs_while_loading(&self) {
+        let loading = matches!(self.images.get(&self.current), Some(Slot::Loading) | None);
+        self.workers.pause_thumbs(loading && !self.paths.is_empty());
     }
 
     fn receive(&mut self, ctx: &Context) {
@@ -533,7 +551,7 @@ impl Viewer {
         let last = ((((rect.right() - left) / CELL.x).ceil()) as usize).min(n);
 
         // Ask for thumbnails a little beyond what is visible.
-        let ahead = 40;
+        let ahead = if self.network { 2 } else { 40 };
         let wanted: Vec<usize> = (first.saturating_sub(ahead)..(last + ahead).min(n))
             .filter(|i| !self.thumbs.contains_key(i))
             .collect();
@@ -627,6 +645,7 @@ impl eframe::App for Viewer {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.pause_thumbs_while_loading();
         self.update_title(ctx);
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let ppp = ctx.pixels_per_point();

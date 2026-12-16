@@ -1,4 +1,5 @@
 mod app;
+mod cr3;
 mod decode;
 mod raw;
 mod settings;
@@ -38,7 +39,7 @@ fn list(dir: &Path) -> Vec<PathBuf> {
 fn check(files: &[PathBuf]) {
     for f in files {
         let t = std::time::Instant::now();
-        let full = decode::load(f, FIRST_TARGET);
+        let full = decode::load(f, FIRST_TARGET, decode::Mode::Full);
         let full_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
         let thumb = decode::thumbnail(f, thumbs::SIZE);
@@ -58,6 +59,33 @@ fn check(files: &[PathBuf]) {
 /// When the process started, for `GLINT_TIMING=1`.
 pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Whether `dir` is on a network or FUSE mount (NAS shares, rclone, sshfs),
+/// where every read is slow and costs bandwidth.
+fn on_network(dir: &Path) -> bool {
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    // The mount with the longest mount point containing `dir` is the one it's on.
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
+        let (Some(point), Some(fstype)) = (fields.get(4), fields.get(sep + 1)) else { continue };
+        let point = point.replace("\\040", " ");
+        if dir.starts_with(&point) && best.as_ref().is_none_or(|(len, _)| point.len() > *len) {
+            best = Some((point.len(), fstype.to_string()));
+        }
+    }
+    best.is_some_and(|(_, fs)| {
+        fs.starts_with("fuse")
+            || ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs"]
+                .contains(&fs.as_str())
+    })
+}
+
 fn main() -> eframe::Result {
     START.get_or_init(std::time::Instant::now);
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -68,6 +96,16 @@ fn main() -> eframe::Result {
     let arg = args.into_iter().next();
     let target = arg.unwrap_or_else(|| PathBuf::from("."));
 
+    let dir = if target.is_dir() {
+        target.clone()
+    } else {
+        target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    };
+    let network = on_network(&dir);
     let (mut paths, current) = if target.is_dir() {
         (list(&target), 0)
     } else {
@@ -90,7 +128,7 @@ fn main() -> eframe::Result {
     paths.shrink_to_fit();
 
     // Start decoding before the window exists, so the two overlap.
-    let workers = workers::Workers::start(paths.clone(), FIRST_TARGET);
+    let workers = workers::Workers::start(paths.clone(), FIRST_TARGET, network);
     if !paths.is_empty() {
         workers.want_images(vec![current]);
     }
@@ -108,6 +146,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "glint",
         options,
-        Box::new(move |cc| Ok(Box::new(app::Viewer::new(&cc.egui_ctx, paths, current, workers)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::Viewer::new(&cc.egui_ctx, paths, current, workers, network)))
+        }),
     )
 }

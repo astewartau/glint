@@ -18,6 +18,12 @@ almost any image format.
 - Thumbnails come from the shared freedesktop cache (`~/.cache/thumbnails`), so
   folders already opened in Dolphin fill the strip at once. New thumbnails are
   saved there too.
+- The photo you're looking at always loads first; thumbnails wait for it.
+- Canon CR3 files are read directly, touching only the small parts needed: the
+  160 px thumbnail for the strip, and the full-size JPEG for the view.
+- On network folders (NAS shares, rclone, sshfs, NFS), glint reads one image at
+  a time, starts with each CR3's 1620 px preview before the full image, preloads
+  only one photo either side, and thumbnails only what's on screen.
 
 ## Formats
 

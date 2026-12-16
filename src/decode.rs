@@ -14,7 +14,7 @@ use egui::{Color32, ColorImage};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use crate::raw;
+use crate::{cr3, raw};
 
 /// Textures larger than this on either side are shrunk (most GPUs allow 16384).
 pub const MAX_TEXTURE: u32 = 16384;
@@ -30,6 +30,18 @@ pub const EXTENSIONS: &[&str] = &[
     "jxl", "tif", "tiff", "bmp", "dib", "ico", "cur", "tga", "dds", "hdr", "exr", "qoi", "ppm",
     "pgm", "pbm", "pnm", "pam", "ff", "farbfeld", "svg", "svgz",
 ];
+
+/// What a decode is for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// A strip thumbnail.
+    Thumb,
+    /// The view, from a smaller embedded preview where one exists (for slow
+    /// network folders; the full image follows when shown large).
+    Quick,
+    /// The view, from the best source.
+    Full,
+}
 
 pub struct Loaded {
     pub image: ColorImage,
@@ -53,14 +65,14 @@ fn extension(path: &Path) -> String {
 
 /// Decodes `path` upright, aiming for `target` pixels on the long side
 /// (more is fine; less only if the file is smaller).
-pub fn load(path: &Path, target: u32) -> Result<Loaded, String> {
+pub fn load(path: &Path, target: u32, mode: Mode) -> Result<Loaded, String> {
     let ext = extension(path);
     if ext == "svg" || ext == "svgz" {
         let side = target.min(MAX_SVG);
         let (image, full) = svg(path, side)?;
         return Ok(Loaded { image, full, complete: side >= MAX_SVG });
     }
-    let (img, full) = decode(path, &ext, target)?;
+    let (img, full) = decode(path, &ext, target, mode)?;
     let complete = img.width().max(img.height()) >= full[0].max(full[1]);
     let image = to_color_image(img, MAX_TEXTURE);
     // Shrinking to fit the GPU is as detailed as it can get, too.
@@ -74,13 +86,23 @@ pub fn thumbnail(path: &Path, size: u32) -> Result<ColorImage, String> {
     if ext == "svg" || ext == "svgz" {
         return svg(path, size).map(|(img, _)| img);
     }
-    let (img, _) = decode(path, &ext, size)?;
+    let (img, _) = decode(path, &ext, size, Mode::Thumb)?;
     Ok(to_color_image(img.thumbnail(size, size), size))
 }
 
 /// Returns the pixels (at least `target` on the long side where possible)
 /// and the full upright size.
-fn decode(path: &Path, ext: &str, target: u32) -> Result<(DynamicImage, [u32; 2]), String> {
+fn decode(
+    path: &Path,
+    ext: &str,
+    target: u32,
+    mode: Mode,
+) -> Result<(DynamicImage, [u32; 2]), String> {
+    if ext == "cr3" {
+        if let Some(result) = canon(path, target, mode) {
+            return Ok(result);
+        }
+    }
     if raw::EXTENSIONS.contains(&ext) {
         return raw_file(path, target);
     }
@@ -102,6 +124,43 @@ fn decode(path: &Path, ext: &str, target: u32) -> Result<(DynamicImage, [u32; 2]
         .or_else(|e| heif(path).map(with_size).map_err(|_| e))
         .or_else(|e| jxl(path).map(with_size).map_err(|_| e))
         .or_else(|e| raw_file(path, target).map_err(|_| e))
+}
+
+/// A CR3 read directly, touching only the parts of the file needed.
+fn canon(path: &Path, target: u32, mode: Mode) -> Option<(DynamicImage, [u32; 2])> {
+    let j = match mode {
+        Mode::Thumb => cr3::jpeg(path, cr3::Size::Thumb)
+            .or_else(|| cr3::jpeg(path, cr3::Size::Preview))?,
+        Mode::Quick => cr3::jpeg(path, cr3::Size::Preview)?,
+        Mode::Full => cr3::jpeg(path, cr3::Size::Full)?,
+    };
+    let (mut img, mut full) = jpeg(&j.bytes, target, Some(j.orientation)).ok()?;
+    if mode == Mode::Thumb {
+        img = trim_black_bands(img);
+    }
+    if let Some(mut f) = j.full {
+        if swaps_axes(j.orientation) {
+            f.swap(0, 1);
+        }
+        full = f;
+    }
+    Some((img, full))
+}
+
+/// Removes the black bands Canon pads its 4:3 thumbnail with.
+fn trim_black_bands(img: DynamicImage) -> DynamicImage {
+    let luma = img.to_luma8();
+    let (w, h) = luma.dimensions();
+    let dark_row = |y: u32| (0..w).map(|x| luma.get_pixel(x, y)[0] as u32).sum::<u32>() < 12 * w;
+    let dark_col = |x: u32| (0..h).map(|y| luma.get_pixel(x, y)[0] as u32).sum::<u32>() < 12 * h;
+    let top = (0..h).take_while(|&y| dark_row(y)).count() as u32;
+    let bottom = (0..h).rev().take_while(|&y| dark_row(y)).count() as u32;
+    let left = (0..w).take_while(|&x| dark_col(x)).count() as u32;
+    let right = (0..w).rev().take_while(|&x| dark_col(x)).count() as u32;
+    if top + bottom >= h / 2 || left + right >= w / 2 {
+        return img; // a genuinely dark picture, not padding
+    }
+    img.crop_imm(left, top, w - left - right, h - top - bottom)
 }
 
 fn with_size(img: DynamicImage) -> (DynamicImage, [u32; 2]) {

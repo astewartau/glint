@@ -1,3 +1,5 @@
+<img src="assets/glint.svg" width="96" align="right" alt="">
+
 # glint
 
 A minimal image viewer for Linux that opens instantly: a translucent window,
@@ -37,9 +39,18 @@ Animated images show their first frame.
 | 0 or Z / 1 | Fit / 100% |
 | T | Show or hide the photo strip |
 | F or F11 | Fullscreen |
-| Esc / Q | Leave fullscreen, or quit |
+| Esc / Q | Quit (Esc closes the settings window first) |
 
 Click a thumbnail to jump to it; scroll over the strip to browse it.
+Right-click for a menu with fit, actual size, fullscreen, the strip and
+**Settings**.
+
+## Settings
+
+Right-click → Settings: zoom per wheel step, wheel direction, animation
+snappiness, glide after a flick (and how far), background opacity, the photo
+strip, enlarging small images, and wrapping around at the end of the folder.
+They are saved in `~/.config/glint/settings.conf`.
 
 ## Building
 
@@ -49,6 +60,7 @@ Needs Rust, and the system libraries libjpeg-turbo, libheif, libraw and dav1d
 ```bash
 cargo install --path . --root ~/.local
 cp assets/glint.desktop ~/.local/share/applications/
+install -Dm644 assets/glint.svg ~/.local/share/icons/hicolor/scalable/apps/glint.svg
 ```
 
 `glint --check FILE...` decodes files without opening a window and prints how

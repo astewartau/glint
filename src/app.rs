@@ -8,13 +8,12 @@ use egui::{
     TextureWrapMode, Vec2, ViewportCommand,
 };
 
+use crate::settings::Settings;
 use crate::workers::{Done, Workers};
 
 const STRIP_HEIGHT: f32 = 88.0;
 const CELL: Vec2 = vec2(76.0, 64.0);
-/// How fast zoom and pan animations settle (higher is snappier).
-const EASE: f32 = 16.0;
-/// How quickly a flung pan slows down.
+/// How quickly a flung pan slows down at the default glide length.
 const FRICTION: f32 = 5.5;
 const MAX_SCALE: f32 = 64.0;
 /// Full images kept in memory on each side of the current one.
@@ -63,7 +62,11 @@ pub struct Viewer {
     velocity: Vec2,
     fit: bool,
 
-    strip: bool,
+    settings: Settings,
+    settings_open: bool,
+    /// The direction last moved through the folder, so loading runs ahead of it.
+    forward: bool,
+
     strip_x: f32,
     strip_target: f32,
     strip_user_until: Option<Instant>,
@@ -88,8 +91,10 @@ impl Viewer {
         workers.set_context(ctx.clone());
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::TRANSPARENT;
-        visuals.window_fill = Color32::TRANSPARENT;
+        // Menus and the settings window: dark and slightly see-through.
+        visuals.window_fill = Color32::from_rgba_premultiplied(24, 24, 28, 238);
         ctx.set_visuals(visuals);
+        ctx.style_mut(|style| style.interaction.selectable_labels = false);
         let mut v = Viewer {
             paths,
             current,
@@ -103,7 +108,9 @@ impl Viewer {
             anchor: None,
             velocity: Vec2::ZERO,
             fit: true,
-            strip: true,
+            settings: Settings::load(),
+            settings_open: false,
+            forward: true,
             strip_x: 0.0,
             strip_target: 0.0,
             strip_user_until: None,
@@ -128,8 +135,12 @@ impl Viewer {
         }
         let mut order = vec![self.current];
         for d in 1..=KEEP.min(n / 2 + 1) {
-            order.push((self.current + d) % n);
-            order.push((self.current + n - d % n) % n);
+            let (next, prev) = ((self.current + d) % n, (self.current + n - d % n) % n);
+            if self.forward {
+                order.extend([next, prev]);
+            } else {
+                order.extend([prev, next]);
+            }
         }
         order.dedup();
         for &i in &order {
@@ -169,9 +180,13 @@ impl Viewer {
 
     fn step(&mut self, delta: isize) {
         let n = self.len() as isize;
-        if n > 0 {
-            self.go(((self.current as isize + delta).rem_euclid(n)) as usize);
+        if n == 0 {
+            return;
         }
+        let i = self.current as isize + delta;
+        let i = if self.settings.wrap_around { i.rem_euclid(n) } else { i.clamp(0, n - 1) };
+        self.forward = delta > 0;
+        self.go(i as usize);
     }
 
     fn receive(&mut self, ctx: &Context) {
@@ -244,8 +259,10 @@ impl Viewer {
 
     fn fit_scale(&self, view: Rect, size: Vec2, ppp: f32) -> f32 {
         let s = (view.width() * ppp / size.x).min(view.height() * ppp / size.y);
-        // Small images stay at 100% rather than being blown up.
-        if matches!(self.images.get(&self.current), Some(Slot::Ready { .. })) {
+        // Small images stay at 100% rather than being blown up, unless asked.
+        if !self.settings.enlarge_small
+            && matches!(self.images.get(&self.current), Some(Slot::Ready { .. }))
+        {
             s.min(1.0)
         } else {
             s
@@ -294,7 +311,7 @@ impl Viewer {
             self.offset = self.target_offset;
             return false;
         }
-        let k = 1.0 - (-EASE * dt).exp();
+        let k = 1.0 - (-self.settings.animation_speed * dt).exp();
         let mut moving = false;
 
         // Ease in log space, so zooming in and out feel equally smooth.
@@ -312,10 +329,13 @@ impl Viewer {
             if !moving {
                 self.anchor = None;
             }
+        } else if dragging {
+            // The drag itself moves the image; momentum applies after letting go.
+            self.target_offset = self.offset;
         } else if self.velocity.length() > 5.0 {
             self.offset += self.velocity * dt;
             self.target_offset = self.offset;
-            self.velocity *= (-FRICTION * dt).exp();
+            self.velocity *= (-FRICTION / self.settings.glide_length * dt).exp();
             // A fling stops at the edges rather than throwing the image away.
             let limited = self.constrain(self.offset, view, size, ppp);
             if limited.x != self.offset.x {
@@ -355,6 +375,13 @@ impl Viewer {
     }
 
     fn keyboard(&mut self, ctx: &Context, view: Rect, size: Option<Vec2>, ppp: f32) {
+        if self.settings_open {
+            // Keys belong to the settings window; Esc closes it.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.settings_open = false;
+            }
+            return;
+        }
         let (next, prev, home, end) = ctx.input(|i| {
             let any = |keys: &[Key]| keys.iter().any(|k| i.key_pressed(*k));
             (
@@ -377,24 +404,23 @@ impl Viewer {
             self.go(self.len() - 1);
         }
 
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        ctx.input(|i| {
-            if i.key_pressed(Key::F) || i.key_pressed(Key::F11) {
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
-            }
-            if i.key_pressed(Key::Escape) {
-                if fullscreen {
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-            if i.key_pressed(Key::Q) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+        // Read the keys first: sending a viewport command while `ctx.input`
+        // holds its lock deadlocks.
+        let (toggle_full, quit) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::F) || i.key_pressed(Key::F11),
+                i.key_pressed(Key::Escape) || i.key_pressed(Key::Q),
+            )
         });
+        if toggle_full {
+            self.toggle_fullscreen(ctx);
+        }
+        if quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         if ctx.input(|i| i.key_pressed(Key::T)) {
-            self.strip = !self.strip;
+            self.settings.show_strip = !self.settings.show_strip;
+            self.settings.save();
         }
 
         let Some(size) = size else { return };
@@ -419,6 +445,41 @@ impl Viewer {
         if actual {
             self.zoom_to(1.0, center, view, ppp);
         }
+    }
+
+    fn context_menu(&mut self, ctx: &Context, response: &egui::Response, view: Rect, ppp: f32) {
+        response.context_menu(|ui| {
+            ui.set_min_width(190.0);
+            if ui.button("Fit to window\t0").clicked() {
+                self.fit_view();
+                ui.close_menu();
+            }
+            if ui.button("Actual size\t1").clicked() {
+                self.zoom_to(1.0, view.center(), view, ppp);
+                ui.close_menu();
+            }
+            if ui.button("Fullscreen\tF").clicked() {
+                self.toggle_fullscreen(ctx);
+                ui.close_menu();
+            }
+            if ui.checkbox(&mut self.settings.show_strip, "Photo strip").changed() {
+                self.settings.save();
+            }
+            ui.separator();
+            if ui.button("Settings…").clicked() {
+                self.settings_open = true;
+                ui.close_menu();
+            }
+            if ui.button("Quit\tEsc").clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn toggle_fullscreen(&self, ctx: &Context) {
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
     }
 
     fn update_title(&mut self, ctx: &Context) {
@@ -461,7 +522,7 @@ impl Viewer {
             let centre = self.current as f32 * CELL.x + CELL.x / 2.0 - rect.width() / 2.0;
             self.strip_target = centre.clamp(0.0, max_x);
         }
-        let k = 1.0 - (-EASE * dt).exp();
+        let k = 1.0 - (-self.settings.animation_speed * dt).exp();
         let d = self.strip_target - self.strip_x;
         let moving = d.abs() > 0.3;
         self.strip_x = if moving { self.strip_x + d * k } else { self.strip_target };
@@ -560,7 +621,8 @@ impl Viewer {
 impl eframe::App for Viewer {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Premultiplied: a dark, see-through backdrop.
-        [0.015, 0.015, 0.02, 0.72]
+        let a = self.settings.background_opacity;
+        [0.02 * a, 0.02 * a, 0.026 * a, a]
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -581,7 +643,7 @@ impl eframe::App for Viewer {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let full = ui.max_rect();
-                let (view, strip_rect) = if self.strip && self.len() > 1 {
+                let (view, strip_rect) = if self.settings.show_strip && self.len() > 1 {
                     let (top, bottom) = full.split_top_bottom_at_y(full.bottom() - STRIP_HEIGHT);
                     (top, Some(bottom))
                 } else {
@@ -597,8 +659,9 @@ impl eframe::App for Viewer {
                     // Wheel and pinch zoom around the pointer.
                     let (scroll, pinch, hover) =
                         ui.input(|i| (i.raw_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
-                    if let Some(p) = hover.filter(|p| view.contains(*p)) {
-                        let factor = pinch * (scroll.y * 0.0022).exp();
+                    // `hovered` is false under the settings window or a menu.
+                    if let Some(p) = hover.filter(|_| response.hovered()) {
+                        let factor = pinch * self.settings.wheel_factor(scroll.y);
                         if (factor - 1.0).abs() > 1e-4 {
                             self.zoom_by(factor, p, view, size, ppp);
                         }
@@ -615,7 +678,7 @@ impl eframe::App for Viewer {
                     } else if response.drag_stopped() {
                         // A pointer that stopped before letting go doesn't fling.
                         let idle = ui.input(|i| i.pointer.time_since_last_movement());
-                        if idle > 0.06 {
+                        if idle > 0.06 || !self.settings.glide {
                             self.velocity = Vec2::ZERO;
                         }
                     }
@@ -678,6 +741,7 @@ impl eframe::App for Viewer {
                     _ => {}
                 }
                 self.draw_info(&painter, view);
+                self.context_menu(ctx, &response, view, ppp);
                 if self.last_nav.elapsed().as_secs_f32() < 2.2 {
                     moving = true;
                 }
@@ -686,6 +750,22 @@ impl eframe::App for Viewer {
                     moving |= self.draw_strip(ui, r, dt);
                 }
             });
+
+        if self.settings_open {
+            let mut open = true;
+            let changed = egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| self.settings.ui(ui))
+                .and_then(|r| r.inner)
+                .unwrap_or(false);
+            if changed {
+                self.settings.save();
+            }
+            self.settings_open = open;
+        }
 
         if moving {
             ctx.request_repaint();

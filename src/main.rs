@@ -1,6 +1,7 @@
 mod app;
 mod decode;
 mod raw;
+mod settings;
 mod thumbs;
 mod workers;
 

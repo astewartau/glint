@@ -64,7 +64,7 @@ Animated images show their first frame.
 | Wheel, pinch, + / − | Zoom (around the pointer) |
 | Drag | Pan (flick to glide) |
 | Double-click | Toggle fit and 100% |
-| 0 or Z / 1 | Fit / 100% |
+| 0 or Z / 1 | Fit / 100% (the zoom level shows briefly in the corner while it changes) |
 | Ctrl+C | Copy the image (full resolution) |
 | T | Show or hide the photo strip |
 | F or F11 | Fullscreen |

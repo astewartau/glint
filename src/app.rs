@@ -73,6 +73,10 @@ pub struct Viewer {
     toast: Option<(String, Instant)>,
     /// A small repeating checkerboard, made on first use.
     checker: Option<TextureHandle>,
+    /// When the zoom last changed (for the fading zoom readout), and the
+    /// image and scale last seen, to tell zooming apart from changing image.
+    zoom_changed: Option<Instant>,
+    last_zoom: (usize, f32),
     /// A message from a background task (copying), shown as a toast.
     pending_toast: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The folder is on a network mount: preload less, thumbnail only what's visible.
@@ -145,6 +149,8 @@ impl Viewer {
             open_with: None,
             toast: None,
             checker: None,
+            zoom_changed: None,
+            last_zoom: (usize::MAX, 0.0),
             pending_toast: Default::default(),
             network,
             forward: true,
@@ -292,6 +298,7 @@ impl Viewer {
 
     /// Keeps the view steady when the full image replaces its enlarged thumbnail.
     fn replace_placeholder(&mut self, full: [u32; 2]) {
+        self.last_zoom = (usize::MAX, 0.0); // not a zoom the user made
         if self.fit {
             self.scale = 0.0; // snap to the new fit size
             return;
@@ -837,6 +844,37 @@ impl Viewer {
         true
     }
 
+    /// Starts the zoom readout when the scale changes on the same image.
+    fn note_zoom_change(&mut self) {
+        let (idx, scale) = self.last_zoom;
+        if idx == self.current && scale > 0.0 && (self.scale / scale - 1.0).abs() > 1e-3 {
+            self.zoom_changed = Some(Instant::now());
+        }
+        self.last_zoom = (self.current, self.scale);
+    }
+
+    /// The zoom level, bottom right, fading out after zooming stops.
+    fn draw_zoom(&self, painter: &egui::Painter, view: Rect) -> bool {
+        let Some(t) = self.zoom_changed else { return false };
+        let age = t.elapsed().as_secs_f32();
+        let alpha = if age < 1.2 { 1.0 } else { 1.0 - (age - 1.2) / 0.5 };
+        if alpha <= 0.0 {
+            return false;
+        }
+        let pct = self.scale * 100.0;
+        let text = if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
+        let galley = painter.layout_no_wrap(
+            text,
+            FontId::proportional(14.0),
+            Color32::from_white_alpha((235.0 * alpha) as u8),
+        );
+        let pos = view.right_bottom() - vec2(14.0 + galley.size().x, 12.0 + galley.size().y);
+        let bg = Rect::from_min_size(pos, galley.size()).expand2(vec2(9.0, 5.0));
+        painter.rect_filled(bg, CornerRadius::same(6), Color32::from_black_alpha((140.0 * alpha) as u8));
+        painter.galley(pos, galley, Color32::WHITE);
+        true
+    }
+
     fn draw_info(&self, painter: &egui::Painter, view: Rect) {
         let age = self.last_nav.elapsed().as_secs_f32();
         let alpha = if age < 1.6 { 1.0 } else { (1.0 - (age - 1.6) / 0.5).max(0.0) };
@@ -940,6 +978,7 @@ impl eframe::App for Viewer {
                         }
                     }
                     moving |= self.animate(dt, view, size, ppp, response.dragged());
+                    self.note_zoom_change();
                     self.upgrade_if_zoomed();
                 }
 
@@ -995,6 +1034,9 @@ impl eframe::App for Viewer {
                     _ => {}
                 }
                 self.draw_info(&painter, view);
+                if self.draw_zoom(&painter, view) {
+                    moving = true;
+                }
                 if self.draw_loading(&painter, view, size.is_some(), ui.input(|i| i.time) as f32) {
                     moving = true;
                 }

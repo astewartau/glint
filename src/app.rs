@@ -25,6 +25,10 @@ enum Slot {
     Ready {
         tex: TextureHandle,
         full: [u32; 2],
+        /// Whether the texture has all the detail the file has.
+        complete: bool,
+        /// Whether a full-resolution reload has been asked for.
+        upgrading: bool,
     },
     Failed(String),
 }
@@ -66,6 +70,8 @@ pub struct Viewer {
 
     last_nav: Instant,
     title: String,
+    target_set: bool,
+    timed: bool,
 }
 
 fn texture_options() -> TextureOptions {
@@ -103,6 +109,8 @@ impl Viewer {
             strip_user_until: None,
             last_nav: Instant::now(),
             title: String::new(),
+            target_set: false,
+            timed: false,
         };
         v.request_around();
         v
@@ -173,12 +181,24 @@ impl Viewer {
                     if !self.images.contains_key(&idx) {
                         continue; // navigated away meanwhile
                     }
+                    let was_ready = matches!(self.images.get(&idx), Some(Slot::Ready { .. }));
+                    if let Ok(l) = &result {
+                        if idx == self.current && !was_ready {
+                            self.replace_placeholder(l.full);
+                        }
+                    }
                     let slot = match result {
-                        Ok((img, full)) => Slot::Ready {
-                            tex: ctx.load_texture(format!("img{idx}"), img, texture_options()),
-                            full,
+                        Ok(l) => Slot::Ready {
+                            tex: ctx.load_texture(format!("img{idx}"), l.image, texture_options()),
+                            full: l.full,
+                            complete: l.complete,
+                            upgrading: false,
                         },
-                        Err(e) => Slot::Failed(e),
+                        Err(e) => match self.images.get(&idx) {
+                            // A failed full-resolution reload keeps what is already shown.
+                            Some(Slot::Ready { .. }) => continue,
+                            _ => Slot::Failed(e),
+                        },
                     };
                     self.images.insert(idx, slot);
                 }
@@ -191,6 +211,22 @@ impl Viewer {
                     };
                     self.thumbs.insert(idx, slot);
                 }
+            }
+        }
+    }
+
+    /// Keeps the view steady when the full image replaces its enlarged thumbnail.
+    fn replace_placeholder(&mut self, full: [u32; 2]) {
+        if self.fit {
+            self.scale = 0.0; // snap to the new fit size
+            return;
+        }
+        if let Some(ThumbSlot::Ready(t)) = self.thumbs.get(&self.current) {
+            let ratio = t.size_vec2().x / full[0] as f32;
+            self.scale *= ratio;
+            self.target_scale *= ratio;
+            if let Some(a) = &mut self.anchor {
+                a.image /= ratio;
             }
         }
     }
@@ -238,8 +274,16 @@ impl Viewer {
         self.target_offset = Vec2::ZERO;
     }
 
+    /// The nearest offset that keeps the image centred where it is smaller
+    /// than the view, and the view covered where it is larger.
+    fn constrain(&self, offset: Vec2, view: Rect, size: Vec2, ppp: f32) -> Vec2 {
+        let shown = size * (self.target_scale / ppp);
+        let slack = ((shown - view.size()) / 2.0).max(Vec2::ZERO);
+        vec2(offset.x.clamp(-slack.x, slack.x), offset.y.clamp(-slack.y, slack.y))
+    }
+
     /// Advances animations; returns whether anything is still moving.
-    fn animate(&mut self, dt: f32, view: Rect, size: Vec2, ppp: f32) -> bool {
+    fn animate(&mut self, dt: f32, view: Rect, size: Vec2, ppp: f32, dragging: bool) -> bool {
         if self.fit {
             self.target_scale = self.fit_scale(view, size, ppp);
             self.target_offset = Vec2::ZERO;
@@ -272,9 +316,20 @@ impl Viewer {
             self.offset += self.velocity * dt;
             self.target_offset = self.offset;
             self.velocity *= (-FRICTION * dt).exp();
+            // A fling stops at the edges rather than throwing the image away.
+            let limited = self.constrain(self.offset, view, size, ppp);
+            if limited.x != self.offset.x {
+                self.velocity.x = 0.0;
+            }
+            if limited.y != self.offset.y {
+                self.velocity.y = 0.0;
+            }
             moving = true;
         } else {
             self.velocity = Vec2::ZERO;
+            if !dragging {
+                self.target_offset = self.constrain(self.target_offset, view, size, ppp);
+            }
             let d = self.target_offset - self.offset;
             if d.length() > 0.2 {
                 self.offset += d * k;
@@ -284,6 +339,19 @@ impl Viewer {
             }
         }
         moving
+    }
+
+    /// Asks for full resolution once the image is shown larger than its texture.
+    fn upgrade_if_zoomed(&mut self) {
+        let shown = self.scale.max(self.target_scale);
+        if let Some(Slot::Ready { tex, full, complete: false, upgrading }) =
+            self.images.get_mut(&self.current)
+        {
+            if !*upgrading && full[0] as f32 * shown > tex.size()[0] as f32 * 1.02 {
+                *upgrading = true;
+                self.workers.want_hires(self.current);
+            }
+        }
     }
 
     fn keyboard(&mut self, ctx: &Context, view: Rect, size: Option<Vec2>, ppp: f32) {
@@ -500,6 +568,13 @@ impl eframe::App for Viewer {
         self.update_title(ctx);
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let ppp = ctx.pixels_per_point();
+        if !self.target_set {
+            // Decode at the screen's size; anything bigger is only needed on zoom.
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                self.workers.set_target((m.x.max(m.y) * ppp).ceil() as u32);
+                self.target_set = true;
+            }
+        }
         let mut moving = false;
 
         egui::CentralPanel::default()
@@ -552,7 +627,8 @@ impl eframe::App for Viewer {
                             self.fit_view();
                         }
                     }
-                    moving |= self.animate(dt, view, size, ppp);
+                    moving |= self.animate(dt, view, size, ppp, response.dragged());
+                    self.upgrade_if_zoomed();
                 }
 
                 let painter = ui.painter_at(view);
@@ -565,6 +641,12 @@ impl eframe::App for Viewer {
                     match self.images.get(&self.current) {
                         Some(Slot::Ready { tex, .. }) => {
                             painter.image(tex.id(), rect, uv, Color32::WHITE);
+                            if !self.timed && std::env::var_os("GLINT_TIMING").is_some() {
+                                if let Some(start) = crate::START.get() {
+                                    eprintln!("first image drawn after {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+                                }
+                            }
+                            self.timed = true;
                         }
                         _ => {
                             // Show the thumbnail, enlarged, until the full image arrives.

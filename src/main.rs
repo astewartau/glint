@@ -6,8 +6,8 @@ mod workers;
 
 use std::path::{Path, PathBuf};
 
-/// Textures larger than this on either side are shrunk (most GPUs allow 16384).
-const MAX_TEXTURE: u32 = 16384;
+/// Long side decoded for the first image, before the screen size is known.
+const FIRST_TARGET: u32 = 2560;
 
 /// The images in `dir`, in natural order ("img2" before "img10").
 fn list(dir: &Path) -> Vec<PathBuf> {
@@ -32,8 +32,39 @@ fn list(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// `glint --check FILE...`: decode each file without a window and report the
+/// result and time taken, for testing formats and speed.
+fn check(files: &[PathBuf]) {
+    for f in files {
+        let t = std::time::Instant::now();
+        let full = decode::load(f, FIRST_TARGET);
+        let full_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let thumb = decode::thumbnail(f, thumbs::SIZE);
+        let thumb_ms = t.elapsed().as_secs_f64() * 1000.0;
+        match (full, thumb) {
+            (Ok(l), Ok(th)) => println!(
+                "ok    {:>7.1} ms  thumb {:>6.1} ms  {}x{} (texture {}x{}{}, thumb {}x{})  {}",
+                full_ms, thumb_ms, l.full[0], l.full[1], l.image.size[0], l.image.size[1],
+                if l.complete { "" } else { ", reduced" }, th.size[0], th.size[1],
+                f.display()
+            ),
+            (Err(e), _) | (_, Err(e)) => println!("FAIL  {e}  {}", f.display()),
+        }
+    }
+}
+
+/// When the process started, for `GLINT_TIMING=1`.
+pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() -> eframe::Result {
-    let arg = std::env::args_os().nth(1).map(PathBuf::from);
+    START.get_or_init(std::time::Instant::now);
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.first().is_some_and(|a| a.as_os_str() == "--check") {
+        check(&args[1..]);
+        return Ok(());
+    }
+    let arg = args.into_iter().next();
     let target = arg.unwrap_or_else(|| PathBuf::from("."));
 
     let (mut paths, current) = if target.is_dir() {
@@ -58,7 +89,7 @@ fn main() -> eframe::Result {
     paths.shrink_to_fit();
 
     // Start decoding before the window exists, so the two overlap.
-    let workers = workers::Workers::start(paths.clone(), MAX_TEXTURE);
+    let workers = workers::Workers::start(paths.clone(), FIRST_TARGET);
     if !paths.is_empty() {
         workers.want_images(vec![current]);
     }

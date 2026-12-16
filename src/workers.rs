@@ -16,7 +16,7 @@ use crate::{decode, thumbs};
 pub enum Done {
     Image {
         idx: usize,
-        result: Result<(ColorImage, [u32; 2]), String>,
+        result: Result<decode::Loaded, String>,
     },
     Thumb {
         idx: usize,
@@ -30,6 +30,10 @@ struct ImageQueue {
     wanted: Vec<usize>,
     /// Indices being loaded or already handed back.
     taken: HashSet<usize>,
+    /// An image to reload at full resolution, after everything in `wanted`.
+    hires: Option<usize>,
+    /// Long side to decode at for normal loads: the screen's.
+    target: u32,
 }
 
 #[derive(Default)]
@@ -40,7 +44,6 @@ struct ThumbQueue {
 
 struct Shared {
     paths: Vec<PathBuf>,
-    max_side: u32,
     images: Mutex<ImageQueue>,
     images_ready: Condvar,
     thumbs: Mutex<ThumbQueue>,
@@ -55,12 +58,14 @@ pub struct Workers {
 }
 
 impl Workers {
-    pub fn start(paths: Vec<PathBuf>, max_side: u32) -> Self {
+    pub fn start(paths: Vec<PathBuf>, target: u32) -> Self {
         let (tx, rx) = unbounded();
         let shared = Arc::new(Shared {
             paths,
-            max_side,
-            images: Mutex::default(),
+            images: Mutex::new(ImageQueue {
+                target,
+                ..Default::default()
+            }),
             images_ready: Condvar::new(),
             thumbs: Mutex::default(),
             thumbs_ready: Condvar::new(),
@@ -89,6 +94,17 @@ impl Workers {
         let mut q = self.shared.images.lock().unwrap();
         q.wanted = order;
         drop(q);
+        self.shared.images_ready.notify_all();
+    }
+
+    /// Sets the long side normal loads aim for.
+    pub fn set_target(&self, target: u32) {
+        self.shared.images.lock().unwrap().target = target;
+    }
+
+    /// Asks for `idx` again at full resolution.
+    pub fn want_hires(&self, idx: usize) {
+        self.shared.images.lock().unwrap().hires = Some(idx);
         self.shared.images_ready.notify_all();
     }
 
@@ -121,18 +137,21 @@ impl Shared {
 
 fn image_worker(s: &Shared) {
     loop {
-        let idx = {
+        let (idx, target) = {
             let mut q = s.images.lock().unwrap();
             loop {
                 let next = q.wanted.iter().copied().find(|i| !q.taken.contains(i));
                 if let Some(i) = next {
                     q.taken.insert(i);
-                    break i;
+                    break (i, q.target);
+                }
+                if let Some(i) = q.hires.take() {
+                    break (i, decode::MAX_TEXTURE);
                 }
                 q = s.images_ready.wait(q).unwrap();
             }
         };
-        let result = decode::load(&s.paths[idx], s.max_side);
+        let result = decode::load(&s.paths[idx], target);
         s.send(Done::Image { idx, result });
     }
 }

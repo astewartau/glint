@@ -19,6 +19,7 @@ url = "2"
 crossbeam-channel = "0.5"
 natord = "1"
 bytemuck = "1"
+turbojpeg = { version = "1.6", default-features = false, features = ["pkg-config"] }
 
 [profile.release]
 opt-level = 3

@@ -1,14 +1,27 @@
 //! Turning a file into pixels, whatever its format.
+//!
+//! Every load asks for a `target` long side. JPEGs (and the JPEG previews
+//! inside RAW files) are decoded directly at a reduced size by libjpeg-turbo,
+//! which is several times faster than decoding everything and shrinking it.
+//! The viewer asks for screen size first and full resolution only on zoom.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::OnceLock;
 
 use egui::{Color32, ColorImage};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use crate::raw;
+
+/// Textures larger than this on either side are shrunk (most GPUs allow 16384).
+pub const MAX_TEXTURE: u32 = 16384;
+/// Vector images are never rendered larger than this.
+const MAX_SVG: u32 = 8192;
+/// RAW previews smaller than this trigger a full develop instead.
+const MIN_RAW_PREVIEW: u32 = 1000;
 
 /// Extensions listed when scanning a folder. Anything else is skipped, so the
 /// listing never has to open files.
@@ -18,11 +31,16 @@ pub const EXTENSIONS: &[&str] = &[
     "pgm", "pbm", "pnm", "pam", "ff", "farbfeld", "svg", "svgz",
 ];
 
+pub struct Loaded {
+    pub image: ColorImage,
+    /// The picture's real size, upright.
+    pub full: [u32; 2],
+    /// Whether `image` is as detailed as this file gets.
+    pub complete: bool,
+}
+
 pub fn is_image(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let ext = ext.to_ascii_lowercase();
+    let ext = extension(path);
     EXTENSIONS.contains(&ext.as_str()) || raw::EXTENSIONS.contains(&ext.as_str())
 }
 
@@ -33,16 +51,21 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Decodes `path`, upright, at no more than `max_side` pixels on its long side.
-/// Returns the pixels ready for upload plus the image's full size.
-pub fn load(path: &Path, max_side: u32) -> Result<(ColorImage, [u32; 2]), String> {
+/// Decodes `path` upright, aiming for `target` pixels on the long side
+/// (more is fine; less only if the file is smaller).
+pub fn load(path: &Path, target: u32) -> Result<Loaded, String> {
     let ext = extension(path);
     if ext == "svg" || ext == "svgz" {
-        return svg(path, max_side);
+        let side = target.min(MAX_SVG);
+        let (image, full) = svg(path, side)?;
+        return Ok(Loaded { image, full, complete: side >= MAX_SVG });
     }
-    let img = decode(path, &ext, max_side.min(1600))?;
-    let full = [img.width(), img.height()];
-    Ok((to_color_image(img, max_side), full))
+    let (img, full) = decode(path, &ext, target)?;
+    let complete = img.width().max(img.height()) >= full[0].max(full[1]);
+    let image = to_color_image(img, MAX_TEXTURE);
+    // Shrinking to fit the GPU is as detailed as it can get, too.
+    let complete = complete || image.size[0].max(image.size[1]) as u32 >= MAX_TEXTURE;
+    Ok(Loaded { image, full, complete })
 }
 
 /// A small version of `path` for the photo strip.
@@ -51,31 +74,101 @@ pub fn thumbnail(path: &Path, size: u32) -> Result<ColorImage, String> {
     if ext == "svg" || ext == "svgz" {
         return svg(path, size).map(|(img, _)| img);
     }
-    // Any embedded RAW preview is big enough for a thumbnail.
-    let img = decode(path, &ext, 0)?;
+    let (img, _) = decode(path, &ext, size)?;
     Ok(to_color_image(img.thumbnail(size, size), size))
 }
 
-fn decode(path: &Path, ext: &str, min_raw_preview: u32) -> Result<DynamicImage, String> {
+/// Returns the pixels (at least `target` on the long side where possible)
+/// and the full upright size.
+fn decode(path: &Path, ext: &str, target: u32) -> Result<(DynamicImage, [u32; 2]), String> {
     if raw::EXTENSIONS.contains(&ext) {
-        return raw_file(path, min_raw_preview);
+        return raw_file(path, target);
     }
     match ext {
-        "heic" | "heif" | "hif" => return heif(path),
-        "jxl" => return jxl(path),
+        "heic" | "heif" | "hif" => return heif(path).map(with_size),
+        "jxl" => return jxl(path).map(with_size),
         _ => {}
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        if let Ok(result) = jpeg(&bytes, target, None) {
+            return Ok(result);
+        }
     }
     // The general decoders, recognising the format by content so wrongly
     // named files still open. Fall back to the others if they fail.
-    general(path)
-        .or_else(|e| heif(path).map_err(|_| e))
-        .or_else(|e| jxl(path).map_err(|_| e))
-        .or_else(|e| raw_file(path, min_raw_preview).map_err(|_| e))
+    general(bytes)
+        .map(with_size)
+        .or_else(|e| heif(path).map(with_size).map_err(|_| e))
+        .or_else(|e| jxl(path).map(with_size).map_err(|_| e))
+        .or_else(|e| raw_file(path, target).map_err(|_| e))
 }
 
-fn general(path: &Path) -> Result<DynamicImage, String> {
-    let mut reader = ImageReader::open(path)
-        .map_err(|e| e.to_string())?
+fn with_size(img: DynamicImage) -> (DynamicImage, [u32; 2]) {
+    let size = [img.width(), img.height()];
+    (img, size)
+}
+
+/// Decodes a JPEG at the smallest of libjpeg-turbo's built-in scales that is
+/// still at least `target` on the long side. `orientation` overrides the
+/// JPEG's own EXIF (for RAW previews, whose rotation is in the RAW file).
+fn jpeg(
+    bytes: &[u8],
+    target: u32,
+    orientation: Option<Orientation>,
+) -> Result<(DynamicImage, [u32; 2]), String> {
+    use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat, ScalingFactor};
+    let mut d = Decompressor::new().map_err(|e| e.to_string())?;
+    let header = d.read_header(bytes).map_err(|e| e.to_string())?;
+    if matches!(header.colorspace, Colorspace::CMYK | Colorspace::YCCK) {
+        return Err("CMYK JPEG".into());
+    }
+    let long = header.width.max(header.height);
+    let factor = [
+        ScalingFactor::ONE_EIGHTH,
+        ScalingFactor::ONE_QUARTER,
+        ScalingFactor::ONE_HALF,
+    ]
+    .into_iter()
+    .find(|f| f.scale(long) >= target as usize)
+    .unwrap_or(ScalingFactor::ONE);
+    d.set_scaling_factor(factor).map_err(|e| e.to_string())?;
+    let scaled = header.scaled(factor);
+    let mut out = Image {
+        pixels: vec![0u8; 4 * scaled.width * scaled.height],
+        width: scaled.width,
+        pitch: 4 * scaled.width,
+        height: scaled.height,
+        format: PixelFormat::RGBA,
+    };
+    d.decompress(bytes, out.as_deref_mut()).map_err(|e| e.to_string())?;
+    let mut img = DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(scaled.width as u32, scaled.height as u32, out.pixels)
+            .ok_or("JPEG had the wrong size")?,
+    );
+    let orientation = orientation.or_else(|| exif_orientation(Cursor::new(bytes)));
+    let mut full = [header.width as u32, header.height as u32];
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+        if swaps_axes(o) {
+            full.swap(0, 1);
+        }
+    }
+    Ok((img, full))
+}
+
+fn swaps_axes(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+fn general(bytes: Vec<u8>) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     reader.limits(Limits::no_limits());
@@ -117,27 +210,33 @@ fn jxl(path: &Path) -> Result<DynamicImage, String> {
     DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())
 }
 
-fn raw_file(path: &Path, min_preview: u32) -> Result<DynamicImage, String> {
-    let (mut img, upright) = raw::decode(path, min_preview)?;
-    if !upright {
-        if let Some(o) = exif_orientation(path) {
-            img.apply_orientation(o);
+fn raw_file(path: &Path, target: u32) -> Result<(DynamicImage, [u32; 2]), String> {
+    match raw::preview(path) {
+        Ok((raw::Preview::Jpeg(bytes), orientation)) => {
+            if let Ok(r) = jpeg(&bytes, target, Some(orientation)) {
+                if r.1[0].max(r.1[1]) >= MIN_RAW_PREVIEW {
+                    return Ok(r);
+                }
+            }
         }
+        Ok((raw::Preview::Image(mut img), orientation)) => {
+            if img.width().max(img.height()) >= MIN_RAW_PREVIEW {
+                img.apply_orientation(orientation);
+                return Ok(with_size(img));
+            }
+        }
+        Err(_) => {}
     }
-    Ok(img)
+    raw::develop(path).map(with_size)
 }
 
-fn exif_orientation(path: &Path) -> Option<image::metadata::Orientation> {
-    let file = File::open(path).ok()?;
-    let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
-        .ok()?;
+fn exif_orientation<R: std::io::BufRead + std::io::Seek>(mut reader: R) -> Option<Orientation> {
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
-    let value = field.value.get_uint(0)?;
-    image::metadata::Orientation::from_exif(value as u8)
+    Orientation::from_exif(field.value.get_uint(0)? as u8)
 }
 
-fn svg(path: &Path, max_side: u32) -> Result<(ColorImage, [u32; 2]), String> {
+fn svg(path: &Path, side: u32) -> Result<(ColorImage, [u32; 2]), String> {
     use resvg::{tiny_skia, usvg};
     static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
     let options = OPTIONS.get_or_init(|| {
@@ -148,10 +247,9 @@ fn svg(path: &Path, max_side: u32) -> Result<(ColorImage, [u32; 2]), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let tree = usvg::Tree::from_data(&data, options).map_err(|e| e.to_string())?;
     let size = tree.size();
-    // Vectors have no native size worth keeping: render at `max_side` so they
-    // stay crisp when zoomed.
-    let long = size.width().max(size.height()).max(1.0);
-    let scale = max_side as f32 / long;
+    // Vectors have no native size worth keeping: render at `side` so they
+    // stay crisp at the size shown.
+    let scale = side as f32 / size.width().max(size.height()).max(1.0);
     let w = (size.width() * scale).round().max(1.0) as u32;
     let h = (size.height() * scale).round().max(1.0) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("SVG is empty")?;

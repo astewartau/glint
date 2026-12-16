@@ -2,6 +2,56 @@
 
 use std::path::PathBuf;
 
+/// What shows through transparent parts of an image.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Backdrop {
+    White,
+    Black,
+    Checker,
+    /// The see-through window background.
+    None,
+    Custom([u8; 3]),
+}
+
+impl Backdrop {
+    fn to_conf(self) -> String {
+        match self {
+            Backdrop::White => "white".into(),
+            Backdrop::Black => "black".into(),
+            Backdrop::Checker => "checker".into(),
+            Backdrop::None => "none".into(),
+            Backdrop::Custom([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+
+    fn from_conf(v: &str) -> Option<Self> {
+        Some(match v {
+            "white" => Backdrop::White,
+            "black" => Backdrop::Black,
+            "checker" => Backdrop::Checker,
+            "none" => Backdrop::None,
+            _ => {
+                let hex = v.strip_prefix('#')?;
+                if hex.len() != 6 {
+                    return None;
+                }
+                let c = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+                Backdrop::Custom([c(0)?, c(2)?, c(4)?])
+            }
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Backdrop::White => "White",
+            Backdrop::Black => "Black",
+            Backdrop::Checker => "Checkerboard",
+            Backdrop::None => "None (see-through)",
+            Backdrop::Custom(_) => "Custom colour",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     /// How much one wheel step zooms, in percent.
@@ -21,6 +71,8 @@ pub struct Settings {
     pub enlarge_small: bool,
     /// Go from the last image back to the first, and vice versa.
     pub wrap_around: bool,
+    /// Shown behind transparent parts of images.
+    pub image_background: Backdrop,
 }
 
 impl Default for Settings {
@@ -35,6 +87,7 @@ impl Default for Settings {
             show_strip: true,
             enlarge_small: false,
             wrap_around: true,
+            image_background: Backdrop::White,
         }
     }
 }
@@ -72,6 +125,9 @@ impl Settings {
                 "show_strip" => s.show_strip = flag(value).unwrap_or(s.show_strip),
                 "enlarge_small" => s.enlarge_small = flag(value).unwrap_or(s.enlarge_small),
                 "wrap_around" => s.wrap_around = flag(value).unwrap_or(s.wrap_around),
+                "image_background" => {
+                    s.image_background = Backdrop::from_conf(value).unwrap_or(s.image_background)
+                }
                 _ => {}
             }
         }
@@ -87,7 +143,7 @@ impl Settings {
             "# glint settings (also editable from the right-click menu)\n\
              wheel_zoom = {}\ninvert_wheel = {}\nanimation_speed = {}\nglide = {}\n\
              glide_length = {}\nbackground_opacity = {}\nshow_strip = {}\n\
-             enlarge_small = {}\nwrap_around = {}\n",
+             enlarge_small = {}\nwrap_around = {}\nimage_background = {}\n",
             self.wheel_zoom,
             self.invert_wheel,
             self.animation_speed,
@@ -97,6 +153,7 @@ impl Settings {
             self.show_strip,
             self.enlarge_small,
             self.wrap_around,
+            self.image_background.to_conf(),
         );
         let _ = std::fs::write(p, text);
     }
@@ -150,6 +207,31 @@ impl Settings {
 
                 ui.label("At the end of the folder");
                 ui.checkbox(&mut self.wrap_around, "Wrap around to the start");
+                ui.end_row();
+
+                ui.label("Behind transparency");
+                ui.horizontal(|ui| {
+                    let custom = match self.image_background {
+                        Backdrop::Custom(c) => c,
+                        _ => [128, 128, 128],
+                    };
+                    egui::ComboBox::from_id_salt("backdrop")
+                        .selected_text(self.image_background.label())
+                        .show_ui(ui, |ui| {
+                            for b in [
+                                Backdrop::White,
+                                Backdrop::Black,
+                                Backdrop::Checker,
+                                Backdrop::None,
+                                Backdrop::Custom(custom),
+                            ] {
+                                ui.selectable_value(&mut self.image_background, b, b.label());
+                            }
+                        });
+                    if let Backdrop::Custom(c) = &mut self.image_background {
+                        ui.color_edit_button_srgb(c);
+                    }
+                });
                 ui.end_row();
             });
         ui.add_space(6.0);

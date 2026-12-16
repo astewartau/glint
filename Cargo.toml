@@ -20,6 +20,7 @@ crossbeam-channel = "0.5"
 natord = "1"
 bytemuck = "1"
 turbojpeg = { version = "1.6", default-features = false, optional = true }
+arboard = { version = "3", features = ["wayland-data-control"] }
 
 [features]
 # Everything, using the system's libraries (libjpeg-turbo, libheif, libraw,

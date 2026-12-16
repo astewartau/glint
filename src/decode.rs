@@ -80,6 +80,18 @@ pub fn load(path: &Path, target: u32, mode: Mode) -> Result<Loaded, String> {
     Ok(Loaded { image, full, complete })
 }
 
+/// The whole image at full resolution, for copying. SVGs are rendered at
+/// 2048 pixels on the long side.
+pub fn full_rgba(path: &Path) -> Result<image::RgbaImage, String> {
+    let ext = extension(path);
+    if ext == "svg" || ext == "svgz" {
+        let (img, [w, h]) = svg(path, 2048)?;
+        let bytes = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+        return image::RgbaImage::from_raw(w, h, bytes).ok_or_else(|| "SVG had the wrong size".into());
+    }
+    decode(path, &ext, u32::MAX, Mode::Full).map(|(img, _)| img.into_rgba8())
+}
+
 /// A small version of `path` for the photo strip.
 pub fn thumbnail(path: &Path, size: u32) -> Result<ColorImage, String> {
     let ext = extension(path);

@@ -65,6 +65,7 @@ Animated images show their first frame.
 | Drag | Pan (flick to glide) |
 | Double-click | Toggle fit and 100% |
 | 0 or Z / 1 | Fit / 100% |
+| Ctrl+C | Copy the image (full resolution) |
 | T | Show or hide the photo strip |
 | F or F11 | Fullscreen |
 | Esc / Q | Quit (Esc closes the settings window first) |
@@ -72,13 +73,17 @@ Animated images show their first frame.
 Click a thumbnail to jump to it; scroll over the strip to browse it.
 Right-click for a menu with **Open with** (the apps that handle this file's
 type, such as darktable for RAW files, with every other image app under More
-apps), fit, actual size, fullscreen, the strip and **Settings**.
+apps), **Copy image**, **Copy path**, **Show in folder** (selects the file in
+Dolphin, Finder or Explorer), fit, actual size, fullscreen, the strip and
+**Settings**.
 
 ## Settings
 
 Right-click → Settings: zoom per wheel step, wheel direction, animation
 snappiness, glide after a flick (and how far), background opacity, the photo
-strip, enlarging small images, and wrapping around at the end of the folder.
+strip, enlarging small images, wrapping around at the end of the folder, and
+what shows behind transparent parts of images (white by default; black, a
+checkerboard, a custom colour, or the see-through window).
 They are saved in `~/.config/glint/settings.conf`.
 
 ## Building

@@ -8,8 +8,8 @@ use egui::{
     TextureWrapMode, Vec2, ViewportCommand,
 };
 
-use crate::apps;
-use crate::settings::Settings;
+use crate::{actions, apps};
+use crate::settings::{Backdrop, Settings};
 use crate::workers::{Done, Workers};
 
 const STRIP_HEIGHT: f32 = 88.0;
@@ -71,6 +71,10 @@ pub struct Viewer {
     open_with: Option<(usize, apps::Choices)>,
     /// A short message at the bottom of the window, and when it appeared.
     toast: Option<(String, Instant)>,
+    /// A small repeating checkerboard, made on first use.
+    checker: Option<TextureHandle>,
+    /// A message from a background task (copying), shown as a toast.
+    pending_toast: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The folder is on a network mount: preload less, thumbnail only what's visible.
     network: bool,
     /// The direction last moved through the folder, so loading runs ahead of it.
@@ -140,6 +144,8 @@ impl Viewer {
             settings_open: false,
             open_with: None,
             toast: None,
+            checker: None,
+            pending_toast: Default::default(),
             network,
             forward: true,
             strip_x: 0.0,
@@ -464,12 +470,17 @@ impl Viewer {
 
         // Read the keys first: sending a viewport command while `ctx.input`
         // holds its lock deadlocks.
-        let (toggle_full, quit) = ctx.input(|i| {
+        let (toggle_full, quit, copy) = ctx.input(|i| {
             (
                 i.key_pressed(Key::F) || i.key_pressed(Key::F11),
                 i.key_pressed(Key::Escape) || i.key_pressed(Key::Q),
+                // egui turns Ctrl+C (Cmd+C on macOS) into a Copy event.
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
             )
         });
+        if copy {
+            self.copy_image(ctx);
+        }
         if toggle_full {
             self.toggle_fullscreen(ctx);
         }
@@ -509,6 +520,22 @@ impl Viewer {
         response.context_menu(|ui| {
             ui.set_min_width(190.0);
             self.open_with_menu(ui);
+            if ui.button("Copy image\tCtrl+C").clicked() {
+                self.copy_image(ctx);
+                ui.close_menu();
+            }
+            if ui.button("Copy path").clicked() {
+                self.copy_path();
+                ui.close_menu();
+            }
+            if ui.button("Show in folder").clicked() {
+                if let Some(path) = self.paths.get(self.current) {
+                    if let Err(e) = actions::show_in_folder(path) {
+                        self.toast = Some((format!("Couldn't open the folder: {e}"), Instant::now()));
+                    }
+                }
+                ui.close_menu();
+            }
             ui.separator();
             if ui.button("Fit to window\t0").clicked() {
                 self.fit_view();
@@ -577,6 +604,41 @@ impl Viewer {
         }
     }
 
+    /// Fills `rect` with what should show through transparent parts of an
+    /// image. `square` is the checkerboard's square size in points.
+    fn draw_backdrop(&mut self, ctx: &Context, painter: &egui::Painter, rect: Rect, square: f32) {
+        let color = match self.settings.image_background {
+            Backdrop::None => return,
+            Backdrop::White => Color32::WHITE,
+            Backdrop::Black => Color32::BLACK,
+            Backdrop::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
+            Backdrop::Checker => {
+                let tex = self.checker.get_or_insert_with(|| {
+                    let (light, dark) = (Color32::from_gray(204), Color32::from_gray(153));
+                    let img = egui::ColorImage {
+                        size: [2, 2],
+                        pixels: vec![light, dark, dark, light],
+                    };
+                    ctx.load_texture(
+                        "checker",
+                        img,
+                        TextureOptions {
+                            magnification: TextureFilter::Nearest,
+                            minification: TextureFilter::Nearest,
+                            wrap_mode: TextureWrapMode::Repeat,
+                            mipmap_mode: None,
+                        },
+                    )
+                });
+                // Each texel is one square, anchored to the image's corner.
+                let uv = Rect::from_min_size(pos2(0.0, 0.0), rect.size() / (2.0 * square));
+                painter.image(tex.id(), rect, uv, Color32::WHITE);
+                return;
+            }
+        };
+        painter.rect_filled(rect, CornerRadius::ZERO, color);
+    }
+
     fn draw_toast(&mut self, painter: &egui::Painter, view: Rect) -> bool {
         let Some((text, since)) = &self.toast else { return false };
         let age = since.elapsed().as_secs_f32();
@@ -595,6 +657,32 @@ impl Viewer {
         painter.rect_filled(bg, CornerRadius::same(255), Color32::from_black_alpha((170.0 * alpha) as u8));
         painter.galley(pos, galley, Color32::WHITE);
         true
+    }
+
+    /// Copies the current image at full resolution, in the background.
+    fn copy_image(&mut self, ctx: &Context) {
+        let Some(path) = self.paths.get(self.current).cloned() else { return };
+        self.toast = Some(("Copying…".into(), Instant::now()));
+        let pending = self.pending_toast.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match actions::copy_image(&path) {
+                Ok(()) => "Copied image".to_string(),
+                Err(e) => format!("Couldn't copy: {e}"),
+            };
+            *pending.lock().unwrap() = Some(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn copy_path(&mut self) {
+        let Some(path) = self.paths.get(self.current) else { return };
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let msg = match actions::copy_text(&abs.to_string_lossy()) {
+            Ok(()) => "Copied path".to_string(),
+            Err(e) => format!("Couldn't copy: {e}"),
+        };
+        self.toast = Some((msg, Instant::now()));
     }
 
     fn toggle_fullscreen(&self, ctx: &Context) {
@@ -692,12 +780,15 @@ impl Viewer {
                 let s = tex.size_vec2();
                 let f = (inner.width() / s.x).min(inner.height() / s.y);
                 let r = Rect::from_center_size(inner.center(), s * f);
+                let id = tex.id();
+                self.draw_backdrop(ui.ctx(), &painter, r, 4.0);
+                let tex_id = id;
                 let tint = if current || hovered {
                     Color32::WHITE
                 } else {
                     Color32::from_gray(185)
                 };
-                painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+                painter.image(tex_id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
             }
             if current {
                 painter.rect_stroke(
@@ -781,6 +872,9 @@ impl eframe::App for Viewer {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        if let Some(msg) = self.pending_toast.lock().unwrap().take() {
+            self.toast = Some((msg, Instant::now()));
+        }
         self.pause_thumbs_while_loading();
         self.update_title(ctx);
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
@@ -856,6 +950,11 @@ impl eframe::App for Viewer {
                         view.center() + self.offset,
                         size * (self.scale / ppp),
                     );
+                    if matches!(self.images.get(&self.current), Some(Slot::Ready { .. }))
+                        || matches!(self.thumbs.get(&self.current), Some(ThumbSlot::Ready(_)))
+                    {
+                        self.draw_backdrop(ctx, &painter, rect, 12.0);
+                    }
                     match self.images.get(&self.current) {
                         Some(Slot::Ready { tex, .. }) => {
                             painter.image(tex.id(), rect, uv, Color32::WHITE);

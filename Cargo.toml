@@ -1,0 +1,30 @@
+[package]
+name = "glint"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal, instant-opening image viewer"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+egui = { version = "0.31", features = ["bytemuck"] }
+image = { version = "0.25", features = ["avif-native"] }
+jxl-oxide = { version = "0.11", features = ["image"] }
+resvg = "0.45"
+libheif-rs = "1"
+kamadak-exif = "0.6"
+png = "0.17"
+md-5 = "0.10"
+url = "2"
+crossbeam-channel = "0.5"
+natord = "1"
+bytemuck = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 3

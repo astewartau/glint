@@ -1,0 +1,612 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use egui::{
+    pos2, vec2, Align2, Color32, Context, CornerRadius, FontId, Key, PointerButton,
+    Pos2, Rect, Sense, Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions,
+    TextureWrapMode, Vec2, ViewportCommand,
+};
+
+use crate::workers::{Done, Workers};
+
+const STRIP_HEIGHT: f32 = 88.0;
+const CELL: Vec2 = vec2(76.0, 64.0);
+/// How fast zoom and pan animations settle (higher is snappier).
+const EASE: f32 = 16.0;
+/// How quickly a flung pan slows down.
+const FRICTION: f32 = 5.5;
+const MAX_SCALE: f32 = 64.0;
+/// Full images kept in memory on each side of the current one.
+const KEEP: usize = 3;
+
+enum Slot {
+    Loading,
+    Ready {
+        tex: TextureHandle,
+        full: [u32; 2],
+    },
+    Failed(String),
+}
+
+enum ThumbSlot {
+    Requested,
+    Ready(TextureHandle),
+    Failed,
+}
+
+/// Where zooming pivots: a fixed image point under a fixed screen point.
+#[derive(Clone, Copy)]
+struct Anchor {
+    screen: Pos2,
+    image: Vec2,
+}
+
+pub struct Viewer {
+    paths: Vec<PathBuf>,
+    current: usize,
+    workers: Workers,
+    images: HashMap<usize, Slot>,
+    thumbs: HashMap<usize, ThumbSlot>,
+
+    // View, in points. `offset` is the image centre relative to the view centre;
+    // `scale` is image pixels to physical screen pixels (1.0 = 100%).
+    scale: f32,
+    target_scale: f32,
+    offset: Vec2,
+    target_offset: Vec2,
+    anchor: Option<Anchor>,
+    velocity: Vec2,
+    fit: bool,
+
+    strip: bool,
+    strip_x: f32,
+    strip_target: f32,
+    strip_user_until: Option<Instant>,
+
+    last_nav: Instant,
+    title: String,
+}
+
+fn texture_options() -> TextureOptions {
+    TextureOptions {
+        magnification: TextureFilter::Linear,
+        minification: TextureFilter::Linear,
+        wrap_mode: TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(TextureFilter::Linear),
+    }
+}
+
+impl Viewer {
+    pub fn new(ctx: &Context, paths: Vec<PathBuf>, current: usize, workers: Workers) -> Self {
+        workers.set_context(ctx.clone());
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::TRANSPARENT;
+        visuals.window_fill = Color32::TRANSPARENT;
+        ctx.set_visuals(visuals);
+        let mut v = Viewer {
+            paths,
+            current,
+            workers,
+            images: HashMap::new(),
+            thumbs: HashMap::new(),
+            scale: 1.0,
+            target_scale: 1.0,
+            offset: Vec2::ZERO,
+            target_offset: Vec2::ZERO,
+            anchor: None,
+            velocity: Vec2::ZERO,
+            fit: true,
+            strip: true,
+            strip_x: 0.0,
+            strip_target: 0.0,
+            strip_user_until: None,
+            last_nav: Instant::now(),
+            title: String::new(),
+        };
+        v.request_around();
+        v
+    }
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Asks for the current image and its neighbours, ahead in the direction of travel first.
+    fn request_around(&mut self) {
+        let n = self.len();
+        if n == 0 {
+            return;
+        }
+        let mut order = vec![self.current];
+        for d in 1..=KEEP.min(n / 2 + 1) {
+            order.push((self.current + d) % n);
+            order.push((self.current + n - d % n) % n);
+        }
+        order.dedup();
+        for &i in &order {
+            self.images.entry(i).or_insert(Slot::Loading);
+        }
+        // Drop images that have fallen out of range.
+        let keep: Vec<usize> = order.clone();
+        let evict: Vec<usize> = self
+            .images
+            .keys()
+            .copied()
+            .filter(|i| !keep.contains(i))
+            .collect();
+        for i in evict {
+            self.images.remove(&i);
+            self.workers.forget_image(i);
+        }
+        self.workers.want_images(order);
+        self.workers.set_thumb_center(self.current);
+    }
+
+    fn go(&mut self, idx: usize) {
+        if self.len() == 0 || idx == self.current {
+            return;
+        }
+        self.current = idx;
+        self.fit = true;
+        self.anchor = None;
+        self.velocity = Vec2::ZERO;
+        self.offset = Vec2::ZERO;
+        self.target_offset = Vec2::ZERO;
+        self.scale = 0.0; // snapped to the fit size on the next frame
+        self.last_nav = Instant::now();
+        self.strip_user_until = None;
+        self.request_around();
+    }
+
+    fn step(&mut self, delta: isize) {
+        let n = self.len() as isize;
+        if n > 0 {
+            self.go(((self.current as isize + delta).rem_euclid(n)) as usize);
+        }
+    }
+
+    fn receive(&mut self, ctx: &Context) {
+        while let Ok(done) = self.workers.done.try_recv() {
+            match done {
+                Done::Image { idx, result } => {
+                    if !self.images.contains_key(&idx) {
+                        continue; // navigated away meanwhile
+                    }
+                    let slot = match result {
+                        Ok((img, full)) => Slot::Ready {
+                            tex: ctx.load_texture(format!("img{idx}"), img, texture_options()),
+                            full,
+                        },
+                        Err(e) => Slot::Failed(e),
+                    };
+                    self.images.insert(idx, slot);
+                }
+                Done::Thumb { idx, image } => {
+                    let slot = match image {
+                        Some(img) => {
+                            ThumbSlot::Ready(ctx.load_texture(format!("th{idx}"), img, texture_options()))
+                        }
+                        None => ThumbSlot::Failed,
+                    };
+                    self.thumbs.insert(idx, slot);
+                }
+            }
+        }
+    }
+
+    /// The current image's full size, from the image or else its thumbnail's shape.
+    fn current_size(&self) -> Option<Vec2> {
+        match self.images.get(&self.current) {
+            Some(Slot::Ready { full, .. }) => Some(vec2(full[0] as f32, full[1] as f32)),
+            _ => match self.thumbs.get(&self.current) {
+                Some(ThumbSlot::Ready(t)) => Some(t.size_vec2()),
+                _ => None,
+            },
+        }
+    }
+
+    fn fit_scale(&self, view: Rect, size: Vec2, ppp: f32) -> f32 {
+        let s = (view.width() * ppp / size.x).min(view.height() * ppp / size.y);
+        // Small images stay at 100% rather than being blown up.
+        if matches!(self.images.get(&self.current), Some(Slot::Ready { .. })) {
+            s.min(1.0)
+        } else {
+            s
+        }
+    }
+
+    fn zoom_by(&mut self, factor: f32, at: Pos2, view: Rect, size: Vec2, ppp: f32) {
+        let min = (self.fit_scale(view, size, ppp) * 0.25).min(0.05);
+        let target = (self.target_scale * factor).clamp(min, MAX_SCALE);
+        self.zoom_to(target, at, view, ppp);
+    }
+
+    fn zoom_to(&mut self, target: f32, at: Pos2, view: Rect, ppp: f32) {
+        // Keep the image point under `at` fixed while the zoom animates.
+        let image = (at - view.center() - self.offset) / (self.scale / ppp);
+        self.anchor = Some(Anchor { screen: at, image });
+        self.target_scale = target;
+        self.fit = false;
+        self.velocity = Vec2::ZERO;
+    }
+
+    fn fit_view(&mut self) {
+        self.fit = true;
+        self.anchor = None;
+        self.velocity = Vec2::ZERO;
+        self.target_offset = Vec2::ZERO;
+    }
+
+    /// Advances animations; returns whether anything is still moving.
+    fn animate(&mut self, dt: f32, view: Rect, size: Vec2, ppp: f32) -> bool {
+        if self.fit {
+            self.target_scale = self.fit_scale(view, size, ppp);
+            self.target_offset = Vec2::ZERO;
+        }
+        if self.scale <= 0.0 {
+            // A new image appears at its resting size, not zooming in from nothing.
+            self.scale = self.target_scale;
+            self.offset = self.target_offset;
+            return false;
+        }
+        let k = 1.0 - (-EASE * dt).exp();
+        let mut moving = false;
+
+        // Ease in log space, so zooming in and out feel equally smooth.
+        let ratio = self.target_scale / self.scale;
+        if (ratio - 1.0).abs() > 1e-4 {
+            self.scale *= ratio.powf(k);
+            moving = true;
+        } else {
+            self.scale = self.target_scale;
+        }
+
+        if let Some(a) = self.anchor {
+            self.offset = a.screen - view.center() - a.image * (self.scale / ppp);
+            self.target_offset = a.screen - view.center() - a.image * (self.target_scale / ppp);
+            if !moving {
+                self.anchor = None;
+            }
+        } else if self.velocity.length() > 5.0 {
+            self.offset += self.velocity * dt;
+            self.target_offset = self.offset;
+            self.velocity *= (-FRICTION * dt).exp();
+            moving = true;
+        } else {
+            self.velocity = Vec2::ZERO;
+            let d = self.target_offset - self.offset;
+            if d.length() > 0.2 {
+                self.offset += d * k;
+                moving = true;
+            } else {
+                self.offset = self.target_offset;
+            }
+        }
+        moving
+    }
+
+    fn keyboard(&mut self, ctx: &Context, view: Rect, size: Option<Vec2>, ppp: f32) {
+        let (next, prev, home, end) = ctx.input(|i| {
+            let any = |keys: &[Key]| keys.iter().any(|k| i.key_pressed(*k));
+            (
+                any(&[Key::ArrowRight, Key::ArrowDown, Key::Space, Key::PageDown, Key::L, Key::J]),
+                any(&[Key::ArrowLeft, Key::ArrowUp, Key::Backspace, Key::PageUp, Key::H, Key::K]),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+            )
+        });
+        if next {
+            self.step(1);
+        }
+        if prev {
+            self.step(-1);
+        }
+        if home {
+            self.go(0);
+        }
+        if end && self.len() > 0 {
+            self.go(self.len() - 1);
+        }
+
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.input(|i| {
+            if i.key_pressed(Key::F) || i.key_pressed(Key::F11) {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+            }
+            if i.key_pressed(Key::Escape) {
+                if fullscreen {
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            if i.key_pressed(Key::Q) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        });
+        if ctx.input(|i| i.key_pressed(Key::T)) {
+            self.strip = !self.strip;
+        }
+
+        let Some(size) = size else { return };
+        let center = view.center();
+        let (zoom_in, zoom_out, fit, actual) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                i.key_pressed(Key::Minus),
+                i.key_pressed(Key::Num0) || i.key_pressed(Key::Z),
+                i.key_pressed(Key::Num1),
+            )
+        });
+        if zoom_in {
+            self.zoom_by(1.5, center, view, size, ppp);
+        }
+        if zoom_out {
+            self.zoom_by(1.0 / 1.5, center, view, size, ppp);
+        }
+        if fit {
+            self.fit_view();
+        }
+        if actual {
+            self.zoom_to(1.0, center, view, ppp);
+        }
+    }
+
+    fn update_title(&mut self, ctx: &Context) {
+        let title = match self.paths.get(self.current) {
+            Some(p) => format!(
+                "{} — {}/{} — glint",
+                p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+                self.current + 1,
+                self.len()
+            ),
+            None => "glint".to_string(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    fn draw_strip(&mut self, ui: &mut egui::Ui, rect: Rect, dt: f32) -> bool {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(120));
+        let n = self.len();
+        let total = n as f32 * CELL.x;
+        let max_x = (total - rect.width()).max(0.0);
+
+        let response = ui.interact(rect, ui.id().with("strip"), Sense::click());
+        let scroll = ui.input(|i| {
+            if response.hovered() {
+                i.raw_scroll_delta.y + i.raw_scroll_delta.x
+            } else {
+                0.0
+            }
+        });
+        if scroll != 0.0 {
+            self.strip_target = (self.strip_target - scroll * 1.5).clamp(0.0, max_x);
+            self.strip_user_until = Some(Instant::now() + std::time::Duration::from_secs(4));
+        }
+        let user = self.strip_user_until.is_some_and(|t| Instant::now() < t);
+        if !user {
+            let centre = self.current as f32 * CELL.x + CELL.x / 2.0 - rect.width() / 2.0;
+            self.strip_target = centre.clamp(0.0, max_x);
+        }
+        let k = 1.0 - (-EASE * dt).exp();
+        let d = self.strip_target - self.strip_x;
+        let moving = d.abs() > 0.3;
+        self.strip_x = if moving { self.strip_x + d * k } else { self.strip_target };
+
+        // When the strip is narrower than the window, centre it.
+        let left = rect.left() + ((rect.width() - total) / 2.0).max(0.0) - self.strip_x;
+        let first = (((rect.left() - left) / CELL.x).floor().max(0.0)) as usize;
+        let last = ((((rect.right() - left) / CELL.x).ceil()) as usize).min(n);
+
+        // Ask for thumbnails a little beyond what is visible.
+        let ahead = 40;
+        let wanted: Vec<usize> = (first.saturating_sub(ahead)..(last + ahead).min(n))
+            .filter(|i| !self.thumbs.contains_key(i))
+            .collect();
+        for &i in &wanted {
+            self.thumbs.insert(i, ThumbSlot::Requested);
+        }
+        if !wanted.is_empty() {
+            self.workers.want_thumbs(wanted, self.current);
+        }
+
+        let hover = response.hover_pos();
+        let mut clicked = None;
+        for i in first..last {
+            let x = left + i as f32 * CELL.x;
+            let cell = Rect::from_min_size(
+                pos2(x + 3.0, rect.center().y - CELL.y / 2.0),
+                vec2(CELL.x - 6.0, CELL.y),
+            );
+            let current = i == self.current;
+            let hovered = hover.is_some_and(|p| cell.contains(p));
+            let bg = if current {
+                Color32::from_white_alpha(40)
+            } else if hovered {
+                Color32::from_white_alpha(22)
+            } else {
+                Color32::from_white_alpha(8)
+            };
+            painter.rect_filled(cell, CornerRadius::same(4), bg);
+            if let Some(ThumbSlot::Ready(tex)) = self.thumbs.get(&i) {
+                let inner = cell.shrink(3.0);
+                let s = tex.size_vec2();
+                let f = (inner.width() / s.x).min(inner.height() / s.y);
+                let r = Rect::from_center_size(inner.center(), s * f);
+                let tint = if current || hovered {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(185)
+                };
+                painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+            }
+            if current {
+                painter.rect_stroke(
+                    cell,
+                    CornerRadius::same(4),
+                    Stroke::new(2.0_f32, Color32::from_white_alpha(220)),
+                    StrokeKind::Inside,
+                );
+            }
+            if hovered && response.clicked() {
+                clicked = Some(i);
+            }
+        }
+        if let Some(i) = clicked {
+            self.go(i);
+        }
+        moving
+    }
+
+    fn draw_info(&self, painter: &egui::Painter, view: Rect) {
+        let age = self.last_nav.elapsed().as_secs_f32();
+        let alpha = if age < 1.6 { 1.0 } else { (1.0 - (age - 1.6) / 0.5).max(0.0) };
+        if alpha <= 0.0 || self.paths.is_empty() {
+            return;
+        }
+        let name = self.paths[self.current]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut text = format!("{}   {}/{}", name, self.current + 1, self.len());
+        if let Some(Slot::Ready { full, .. }) = self.images.get(&self.current) {
+            text.push_str(&format!("   {}×{}", full[0], full[1]));
+        }
+        let galley = painter.layout_no_wrap(
+            text,
+            FontId::proportional(14.0),
+            Color32::from_white_alpha((230.0 * alpha) as u8),
+        );
+        let pos = view.left_top() + vec2(14.0, 12.0);
+        let bg = Rect::from_min_size(pos, galley.size()).expand2(vec2(9.0, 5.0));
+        painter.rect_filled(bg, CornerRadius::same(6), Color32::from_black_alpha((140.0 * alpha) as u8));
+        painter.galley(pos, galley, Color32::WHITE);
+    }
+}
+
+impl eframe::App for Viewer {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Premultiplied: a dark, see-through backdrop.
+        [0.015, 0.015, 0.02, 0.72]
+    }
+
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.receive(ctx);
+        self.update_title(ctx);
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let ppp = ctx.pixels_per_point();
+        let mut moving = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let (view, strip_rect) = if self.strip && self.len() > 1 {
+                    let (top, bottom) = full.split_top_bottom_at_y(full.bottom() - STRIP_HEIGHT);
+                    (top, Some(bottom))
+                } else {
+                    (full, None)
+                };
+
+                let size = self.current_size();
+                self.keyboard(ctx, view, size, ppp);
+                let size = self.current_size();
+
+                let response = ui.interact(view, ui.id().with("view"), Sense::click_and_drag());
+                if let Some(size) = size {
+                    // Wheel and pinch zoom around the pointer.
+                    let (scroll, pinch, hover) =
+                        ui.input(|i| (i.raw_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+                    if let Some(p) = hover.filter(|p| view.contains(*p)) {
+                        let factor = pinch * (scroll.y * 0.0022).exp();
+                        if (factor - 1.0).abs() > 1e-4 {
+                            self.zoom_by(factor, p, view, size, ppp);
+                        }
+                    }
+                    if response.dragged_by(PointerButton::Primary) {
+                        let d = response.drag_delta();
+                        self.offset += d;
+                        self.target_offset = self.offset;
+                        self.anchor = None;
+                        self.fit = false;
+                        if dt > 0.0 {
+                            self.velocity = self.velocity * 0.4 + (d / dt) * 0.6;
+                        }
+                    } else if response.drag_stopped() {
+                        // A pointer that stopped before letting go doesn't fling.
+                        let idle = ui.input(|i| i.pointer.time_since_last_movement());
+                        if idle > 0.06 {
+                            self.velocity = Vec2::ZERO;
+                        }
+                    }
+                    if response.double_clicked() {
+                        if self.fit || self.target_scale < 0.999 {
+                            let at = response.interact_pointer_pos().unwrap_or(view.center());
+                            self.zoom_to(1.0, at, view, ppp);
+                        } else {
+                            self.fit_view();
+                        }
+                    }
+                    moving |= self.animate(dt, view, size, ppp);
+                }
+
+                let painter = ui.painter_at(view);
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                if let Some(size) = size {
+                    let rect = Rect::from_center_size(
+                        view.center() + self.offset,
+                        size * (self.scale / ppp),
+                    );
+                    match self.images.get(&self.current) {
+                        Some(Slot::Ready { tex, .. }) => {
+                            painter.image(tex.id(), rect, uv, Color32::WHITE);
+                        }
+                        _ => {
+                            // Show the thumbnail, enlarged, until the full image arrives.
+                            if let Some(ThumbSlot::Ready(t)) = self.thumbs.get(&self.current) {
+                                painter.image(t.id(), rect, uv, Color32::from_gray(200));
+                            }
+                        }
+                    }
+                }
+                match self.images.get(&self.current) {
+                    Some(Slot::Failed(e)) => {
+                        painter.text(
+                            view.center(),
+                            Align2::CENTER_CENTER,
+                            format!("Can't open this image\n{e}"),
+                            FontId::proportional(16.0),
+                            Color32::from_white_alpha(200),
+                        );
+                    }
+                    _ if self.paths.is_empty() => {
+                        painter.text(
+                            view.center(),
+                            Align2::CENTER_CENTER,
+                            "No images here",
+                            FontId::proportional(18.0),
+                            Color32::from_white_alpha(200),
+                        );
+                    }
+                    _ => {}
+                }
+                self.draw_info(&painter, view);
+                if self.last_nav.elapsed().as_secs_f32() < 2.2 {
+                    moving = true;
+                }
+
+                if let Some(r) = strip_rect {
+                    moving |= self.draw_strip(ui, r, dt);
+                }
+            });
+
+        if moving {
+            ctx.request_repaint();
+        }
+    }
+}

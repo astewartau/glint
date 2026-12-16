@@ -81,6 +81,19 @@ pub struct Viewer {
     timed: bool,
 }
 
+/// A rotating arc, the usual loading indicator. `t` is the time in seconds.
+fn spinner(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, color: Color32, t: f32) {
+    let start = t * 5.0;
+    let sweep = 4.2;
+    let points: Vec<Pos2> = (0..=28)
+        .map(|k| {
+            let a = start + sweep * k as f32 / 28.0;
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(width, color)));
+}
+
 fn texture_options() -> TextureOptions {
     TextureOptions {
         magnification: TextureFilter::Linear,
@@ -203,8 +216,19 @@ impl Viewer {
 
     /// Thumbnails wait while the photo being looked at is still loading.
     fn pause_thumbs_while_loading(&self) {
-        let loading = matches!(self.images.get(&self.current), Some(Slot::Loading) | None);
-        self.workers.pause_thumbs(loading && !self.paths.is_empty());
+        self.workers.pause_thumbs(self.current_loading().is_some());
+    }
+
+    /// What is still loading for the photo being looked at, if anything.
+    fn current_loading(&self) -> Option<&'static str> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        match self.images.get(&self.current) {
+            Some(Slot::Loading) | None => Some("Loading"),
+            Some(Slot::Ready { upgrading: true, .. }) => Some("Loading full resolution"),
+            _ => None,
+        }
     }
 
     fn receive(&mut self, ctx: &Context) {
@@ -227,9 +251,14 @@ impl Viewer {
                             complete: l.complete,
                             upgrading: false,
                         },
-                        Err(e) => match self.images.get(&idx) {
-                            // A failed full-resolution reload keeps what is already shown.
-                            Some(Slot::Ready { .. }) => continue,
+                        Err(e) => match self.images.get_mut(&idx) {
+                            // A failed full-resolution reload keeps what is already
+                            // shown, and isn't tried again.
+                            Some(Slot::Ready { complete, upgrading, .. }) => {
+                                *complete = true;
+                                *upgrading = false;
+                                continue;
+                            }
                             _ => Slot::Failed(e),
                         },
                     };
@@ -380,12 +409,16 @@ impl Viewer {
     }
 
     /// Asks for full resolution once the image is shown larger than its texture.
+    /// On a network folder the quick preview is always followed by the full
+    /// image; elsewhere the full image is only loaded when zoomed past the
+    /// screen-sized one.
     fn upgrade_if_zoomed(&mut self) {
         let shown = self.scale.max(self.target_scale);
+        let network = self.network;
         if let Some(Slot::Ready { tex, full, complete: false, upgrading }) =
             self.images.get_mut(&self.current)
         {
-            if !*upgrading && full[0] as f32 * shown > tex.size()[0] as f32 * 1.02 {
+            if !*upgrading && (network || full[0] as f32 * shown > tex.size()[0] as f32 * 1.02) {
                 *upgrading = true;
                 self.workers.want_hires(self.current);
             }
@@ -542,7 +575,8 @@ impl Viewer {
         }
         let k = 1.0 - (-self.settings.animation_speed * dt).exp();
         let d = self.strip_target - self.strip_x;
-        let moving = d.abs() > 0.3;
+        let mut moving = d.abs() > 0.3;
+        let t = ui.input(|i| i.time) as f32;
         self.strip_x = if moving { self.strip_x + d * k } else { self.strip_target };
 
         // When the strip is narrower than the window, centre it.
@@ -580,6 +614,10 @@ impl Viewer {
                 Color32::from_white_alpha(8)
             };
             painter.rect_filled(cell, CornerRadius::same(4), bg);
+            if matches!(self.thumbs.get(&i), Some(ThumbSlot::Requested)) {
+                spinner(&painter, cell.center(), 9.0, 2.0, Color32::from_white_alpha(110), t);
+                moving = true;
+            }
             if let Some(ThumbSlot::Ready(tex)) = self.thumbs.get(&i) {
                 let inner = cell.shrink(3.0);
                 let s = tex.size_vec2();
@@ -608,6 +646,35 @@ impl Viewer {
             self.go(i);
         }
         moving
+    }
+
+    /// Shows what is loading for the current photo; returns whether anything is.
+    fn draw_loading(&self, painter: &egui::Painter, view: Rect, showing: bool, t: f32) -> bool {
+        let Some(label) = self.current_loading() else {
+            return false;
+        };
+        if !showing {
+            // Nothing on screen yet: a larger spinner in the middle.
+            spinner(painter, view.center(), 22.0, 3.0, Color32::from_white_alpha(170), t);
+        }
+        let galley = painter.layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(13.0),
+            Color32::from_white_alpha(220),
+        );
+        let pad = vec2(10.0, 6.0);
+        let icon = 16.0;
+        let size = vec2(icon + 8.0 + galley.size().x, galley.size().y.max(icon)) + pad * 2.0;
+        let pill = Rect::from_min_size(view.right_top() + vec2(-14.0 - size.x, 12.0), size);
+        painter.rect_filled(pill, CornerRadius::same(255), Color32::from_black_alpha(150));
+        let c = pos2(pill.left() + pad.x + icon / 2.0, pill.center().y);
+        spinner(painter, c, icon / 2.0 - 1.0, 2.0, Color32::from_white_alpha(220), t);
+        painter.galley(
+            pos2(pill.left() + pad.x + icon + 8.0, pill.center().y - galley.size().y / 2.0),
+            galley,
+            Color32::WHITE,
+        );
+        true
     }
 
     fn draw_info(&self, painter: &egui::Painter, view: Rect) {
@@ -760,6 +827,9 @@ impl eframe::App for Viewer {
                     _ => {}
                 }
                 self.draw_info(&painter, view);
+                if self.draw_loading(&painter, view, size.is_some(), ui.input(|i| i.time) as f32) {
+                    moving = true;
+                }
                 self.context_menu(ctx, &response, view, ppp);
                 if self.last_nav.elapsed().as_secs_f32() < 2.2 {
                     moving = true;
